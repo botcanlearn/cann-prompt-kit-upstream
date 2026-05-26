@@ -15,16 +15,17 @@ pip install -e .[all]
 
 ## 生成
 
-3 种典型用法 (业务语义):
+3 种典型用法 (业务语义). 每条带 `--model-name <experiment-tag>` 让产物落到不同目录, 实验互不覆盖:
 
-| 用法 | 命令 |
-|---|---|
-| **CC 单轮** (claude SDK, 直接 prompt → submit, 无迭代) | `cpk-gen-claude --ops sigmoid` |
-| **CC 多轮 (带 wiki)** (模型多次查 wiki → 再 submit) | `cpk-gen-claude --ops sigmoid --with-wiki` |
-| **CC 多轮 (带 wiki + 上板反馈)** (模型 try_kernel 跑真机 N 次 → 修 → submit) | `cpk-gen-claude --ops sigmoid --with-wiki --with-device --alias my-exp` |
-| **API 单轮** (vllm / qwen / 任意 OpenAI 兼容, stdout 直出, 不带多轮) | `cpk-gen-openai --ops sigmoid --model qwen3-coder` |
+| 用法 | 命令 | 落地 |
+|---|---|---|
+| **CC 单轮** (claude SDK, 直接 prompt → submit, 无迭代) | `cpk-gen-claude --ops sigmoid --model-name cc-baseline` | `output/cc-baseline/claude/run0/sigmoid.txt` |
+| **CC 多轮 (带 wiki)** (模型多次查 wiki → 再 submit) | `cpk-gen-claude --ops sigmoid --with-wiki --model-name cc-wiki` | `output/cc-wiki/claude/run0/sigmoid.txt` |
+| **CC 多轮 (带 wiki + 上板反馈)** (模型 try_kernel 跑真机 N 次 → 修 → submit) | `cpk-gen-claude --ops sigmoid --with-wiki --with-device --alias my-exp --model-name cc-wiki-device` | `output/cc-wiki-device/claude/run0/sigmoid.txt` |
+| **API 单轮** (vllm / qwen / 任意 OpenAI 兼容, stdout 直出, 不带多轮) | `cpk-gen-openai --ops sigmoid --model qwen3-coder --model-name qwen3-coder-baseline` | `output/qwen3-coder-baseline/openai/run0/sigmoid.txt` |
 
 > API 路径只做单轮 — qwen 等本地模型主要做一发出全部源码的能力评估; 多轮迭代留给 claude SDK 路径.
+> `--model-name` 不传时, cc 路径默认 `claude-code-sdk`, api 路径默认 `<--model>` 值 — 多次跑同实验会撞同一路径, 用 `--force` 覆盖或换个 `--model-name`.
 
 下面分别给前置 setup + 跨机 / 远端的扩展用法.
 
@@ -47,7 +48,7 @@ ls .claude/skills/ && cat .mcp.json
 
 local 模式 (无外部依赖, 模型用 Read/Glob/Grep 查本地 wiki 目录):
 ```bash
-cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local
+cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local --model-name cc-wiki-local
 ```
 
 ### CC 多轮 (带 wiki + 上板反馈) — cann-eval-web 必须在 8765 跑起来
@@ -57,7 +58,8 @@ cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local
 # 模型可调 try_kernel 工具最多 N 次, 拿真实 NPU verdict 后修代码再 try, 最终 submit
 cpk-gen-claude --ops sigmoid --with-wiki \
     --with-device --device-iterations 5 \
-    --alias my-experiment --device-id 0
+    --alias my-experiment --device-id 0 \
+    --model-name cc-wiki-device
 # 远端 eval URL: --device-eval-url http://<host>:8765 或 env CANN_EVAL_URL
 ```
 
@@ -70,7 +72,7 @@ metrics.jsonl 落每次 try 的 verdict / case_pass / case_total / job_id, 便�
 ```bash
 export OPENAI_BASE_URL=http://<vllm-host>:8000/v1
 export OPENAI_API_KEY=EMPTY
-cpk-gen-openai --ops sigmoid --model qwen3-coder
+cpk-gen-openai --ops sigmoid --model qwen3-coder --model-name qwen3-coder-baseline
 ```
 
 vllm 部署见 [VLLM.md](VLLM.md).
