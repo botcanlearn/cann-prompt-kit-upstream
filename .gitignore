@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# 运行时产物
+output/
+.claude/
+.mcp.json
+
+# 用户本地自定义 optional prompt 草稿 (gitignore 让仓库干净, 用户想 commit 自己取消)
+prompts/optional/_*.md

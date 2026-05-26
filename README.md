@@ -1,0 +1,113 @@
+# cann-prompt-kit
+
+让任意 LLM 生成可被 [cann-bench](https://gitcode.com/qianbi1999/cann-bench) 评测的
+4-string direct-launch 算子源码 `.txt`. 核心是 prompt — 所有 prompt 文本归档在
+`prompts/`, Python 只做加载和注入.
+
+## 安装
+
+```bash
+pip install -e .             # 核心 (pyyaml)
+pip install -e .[claude]     # + claude-agent-sdk
+pip install -e .[openai]     # + openai (vllm / qwen / 任意 openai 兼容 endpoint)
+pip install -e .[all]
+```
+
+## 生成
+
+### Claude Code (claude-agent-sdk, 多轮 + MCP 工具)
+
+```bash
+cpk-gen-claude --ops sigmoid                               # baseline
+cpk-gen-claude --ops sigmoid --with-wiki                   # 默认 skill 模式
+cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local # local wiki 目录
+```
+
+### Qwen / 本地 vllm (OpenAI 兼容, 单轮)
+
+```bash
+export OPENAI_BASE_URL=http://<vllm-host>:8000/v1
+export OPENAI_API_KEY=EMPTY
+cpk-gen-openai --ops sigmoid --model qwen3-coder
+```
+
+vllm 部署见 [VLLM.md](VLLM.md).
+
+### 产物
+
+`output/<model-name>/<backend>/run<N>/<op>.txt` + 同目录 `metrics.jsonl`.
+
+## 改 prompt 改哪里
+
+```
+prompts/
+├── fixed/                                  # 仓 ship 的固定核心 (改前想清楚)
+│   ├── contracts/4string_direct_launch.md  # 4-string 字段契约
+│   ├── rules/{anti_hack, counter_examples, ascendc_pitfalls}.md
+│   ├── sections/{one_shot, algorithm_spec}.md
+│   ├── directives/{plain_stdout, mcp_submit_tool}.md
+│   └── main_assembly.md                    # 整体壳, {{BLOCK}} 占位拼装
+├── ops/                                    # 算子库 — 一算子一目录, 完全自包含
+│   ├── level1/sigmoid/{proto.yaml, golden.py, cases.yaml, desc.md}
+│   ├── level2/rms_norm/...
+│   ├── level3/...
+│   └── level4/...
+├── examples/add/                           # one-shot 示例 (add 4 文件)
+└── optional/                               # 用户自定义, 加 .md 即生效
+    └── README.md                           # 怎么写 + cli 控制
+```
+
+**占位符**: `{{key}}` 双花括号 (避开 C++/cmake 单花括号冲突).
+
+**新增算子**: 在 `prompts/ops/levelN/<op>/` 放四件套 (proto.yaml / golden.py / cases.yaml / desc.md), 立即可用.
+
+**新增 optional 块**: 在 `prompts/optional/` 放 `.md`, 默认按文件名排序自动注入. `--no-optional` 跳过, `--extra-prompt FILE` 临时追加.
+
+## 跟评测的关系
+
+cann-prompt-kit 只负责**生成 .txt**. 落地评测两条路:
+
+| 路径 | 怎么做 |
+|---|---|
+| **本机** | 用 cann-bench 仓的 `agent_gen/write_artifacts.py` 拆 .txt 落到 `examples/direct_launch_example/csrc/ops/<op>/` + 自动注入 `cann_bench/__init__.py` wrapper, 然后 `bash scripts/run_evaluation.sh ...` |
+| **远端** | POST `.txt` 到 cann-eval-web `/api/v1/submit` (端口由部署决定, 比如 8767), 轮询拿 verdict |
+
+## 参数
+
+### `cpk-gen-claude`
+
+```
+--ops          OP_NAME [...]     必填
+--model-name   NAME              输出子目录, 默认 claude-code-sdk
+--runs         N                 默认 1
+--timeout      SEC               默认 1500
+--with-wiki                      启用 wiki 检索
+--wiki-mode    {skill,local}     默认 skill
+--no-optional                    跳过 prompts/optional/*.md 注入
+--extra-prompt FILE [...]        临时追加 md 路径 (可多个)
+```
+
+### `cpk-gen-openai`
+
+```
+--ops          OP_NAME [...]     必填
+--model        NAME              必填, 对应 vllm --served-model-name
+--model-name   NAME              输出子目录, 默认等于 --model
+--runs         N                 默认 1
+--base-url     URL               默认 env OPENAI_BASE_URL 或 localhost:8000/v1
+--api-key      KEY               默认 env OPENAI_API_KEY 或 EMPTY
+--temperature  FLOAT             默认 0.0
+--top-p        FLOAT             默认 1.0
+--max-retries  N                 默认 3 (指数退避)
+--no-optional                    同上
+--extra-prompt FILE [...]        同上
+```
+
+## env
+
+| Env | 作用 | 默认 |
+|---|---|---|
+| `CANN_PROMPT_KIT_DIR` | 仓根 (用 pip install 真装时需要指源仓位置) | 包安装位置往上 3 级 |
+| `CANN_PROMPT_KIT_WIKI_DIR` | local wiki 目录 (--wiki-mode local 用) | `<repo>/../AscendC-Kernel-Wiki/wiki` |
+| `OPENAI_BASE_URL` / `OPENAI_API_KEY` | OpenAI 兼容 endpoint | `http://localhost:8000/v1` / `EMPTY` |
+| `IS_SANDBOX` | FastMCP / Claude skill 沙箱 (root 用户必需) | 启动自动 set `1` |

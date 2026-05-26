@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cann-prompt-kit"
+version = "0.1.0"
+description = "Prompt kit for LLM-generated cann-bench direct-launch ops (4-string .txt)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=5.0",
+]
+
+[project.optional-dependencies]
+claude = ["claude-agent-sdk>=0.1.0"]
+openai = ["openai>=1.0"]
+all = ["claude-agent-sdk>=0.1.0", "openai>=1.0"]
+
+[project.scripts]
+cpk-gen-claude = "cann_prompt_kit.cli.gen_claude:main"
+cpk-gen-openai = "cann_prompt_kit.cli.gen_openai:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
