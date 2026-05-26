@@ -89,10 +89,11 @@ def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
 
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
-                       device_callback=None, max_device_iters: int = 0) -> None:
+                       device_callback=None, max_device_iters: int = 0,
+                       force: bool = False) -> None:
     out_path = out_dir / f"{op}.txt"
-    if out_path.exists():
-        print(f"[INFO] {op}: already generated at {out_path}, skip")
+    if out_path.exists() and not force:
+        print(f"[INFO] {op}: already generated at {out_path}, skip (用 --force 覆盖)")
         return
 
     extra_allowed: list[str] = []
@@ -173,7 +174,8 @@ async def _run_all(args: argparse.Namespace) -> None:
                                    timeout=args.timeout,
                                    with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
                                    device_callback=device_cb,
-                                   max_device_iters=args.device_iterations)
+                                   max_device_iters=args.device_iterations,
+                                   force=args.force)
             except Exception as e:
                 print(f"[ERROR] {op}: {type(e).__name__}: {e}")
 
@@ -192,6 +194,8 @@ def main() -> None:
     parser.add_argument("--with-wiki", action="store_true",
                         help="启用 AscendC Kernel Wiki 检索 (默认 --wiki-mode skill)")
     parser.add_argument("--wiki-mode", choices=("skill", "local"), default="skill")
+    parser.add_argument("--force", action="store_true",
+                        help="覆盖已存在的 <op>.txt (默认 skip)")
     parser.add_argument("--no-optional", action="store_true",
                         help="跳过 prompts/optional/*.md 注入")
     parser.add_argument("--extra-prompt", nargs="*", default=None,

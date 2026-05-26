@@ -62,10 +62,11 @@ def _append_metric(out_dir: Path, op: str, result: OpenAIResult, fields_present:
 
 
 def generate_one(prompt: str, out_dir: Path, op: str, model: str, client, *,
-                 temperature: float, top_p: float, max_retries: int) -> None:
+                 temperature: float, top_p: float, max_retries: int,
+                 force: bool = False) -> None:
     out_path = out_dir / f"{op}.txt"
-    if out_path.exists():
-        print(f"[INFO] {op}: already generated at {out_path}, skip")
+    if out_path.exists() and not force:
+        print(f"[INFO] {op}: already generated at {out_path}, skip (用 --force 覆盖)")
         return
 
     print(f"[INFO] {op}: invoking OpenAI-compat API (model={model}, prompt_len={len(prompt)})")
@@ -115,6 +116,8 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--force", action="store_true",
+                        help="覆盖已存在的 <op>.txt (默认 skip)")
     parser.add_argument("--no-optional", action="store_true",
                         help="跳过 prompts/optional/*.md 注入")
     parser.add_argument("--extra-prompt", nargs="*", default=None,
@@ -146,7 +149,7 @@ def main() -> None:
                 )
                 generate_one(prompt, out_dir, op, args.model, client,
                              temperature=args.temperature, top_p=args.top_p,
-                             max_retries=args.max_retries)
+                             max_retries=args.max_retries, force=args.force)
             except Exception as e:
                 print(f"[ERROR] {op}: {type(e).__name__}: {e}")
 
