@@ -1,0 +1,42 @@
+# ----------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# ----------------------------------------------------------------------------
+
+operator:
+  name: ArgMax
+  category: SortSelect
+  difficulty: L2
+  formula: indices = argmax(input, dim=dim)
+  description: 返回张量在指定维度上的最大值的索引
+  shape_support: 输入支持 0-8 维
+  attrs:
+  - name: dim
+    type: int64
+    description: 计算 argmax 的维度
+    required: true
+  - name: keepdim
+    type: bool
+    description: 是否保留约简维度
+    required: false
+    default: false
+  inputs:
+  - name: input
+    description: 输入张量
+    dtype:
+    - float16
+    - float32
+    - bfloat16
+    - int32
+    - int64
+  outputs:
+  - name: indices
+    description: 最大值的索引张量，dtype 固定 int64
+    dtype:
+    - int64
+  schema: arg_max(Tensor input, int dim, bool keepdim=false) -> Tensor indices

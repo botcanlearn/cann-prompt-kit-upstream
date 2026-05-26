@@ -47,11 +47,12 @@ prompts/
 │   ├── sections/{one_shot, algorithm_spec}.md
 │   ├── directives/{plain_stdout, mcp_submit_tool}.md
 │   └── main_assembly.md                    # 整体壳, {{BLOCK}} 占位拼装
-├── ops/                                    # 算子库 — 一算子一目录, 完全自包含
-│   ├── level1/sigmoid/{proto.yaml, golden.py, cases.yaml, desc.md}
-│   ├── level2/rms_norm/...
-│   ├── level3/...
-│   └── level4/...
+├── ops/                                    # 算子库 (53 个, 一算子一目录, 完全自包含)
+│   ├── level1/   (8 ops, elementwise)
+│   ├── level2/  (16 ops, norm/reduction/sort 等)
+│   ├── level3/  (21 ops, matmul/conv/MoE 等)
+│   └── level4/   (8 ops, attention/RNN/融合算子)
+│   每个 op 含: proto.yaml + golden.py + cases.yaml + desc.md
 ├── examples/add/                           # one-shot 示例 (add 4 文件)
 └── optional/                               # 用户自定义, 加 .md 即生效
     └── README.md                           # 怎么写 + cli 控制
@@ -60,6 +61,22 @@ prompts/
 **占位符**: `{{key}}` 双花括号 (避开 C++/cmake 单花括号冲突).
 
 **新增算子**: 在 `prompts/ops/levelN/<op>/` 放四件套 (proto.yaml / golden.py / cases.yaml / desc.md), 立即可用.
+
+**从 cann-bench 同步算子库** (当上游 tasks/ 有新增):
+
+```bash
+CB=/path/to/cann-bench KIT=/path/to/cann-prompt-kit
+for lvl in level1 level2 level3 level4; do
+    for op_dir in $CB/tasks/$lvl/*/; do
+        op_name=$(basename "$op_dir")
+        dst=$KIT/prompts/ops/$lvl/$op_name
+        mkdir -p "$dst"
+        for f in proto.yaml golden.py cases.yaml desc.md; do
+            [ -f "$op_dir/$f" ] && cp "$op_dir/$f" "$dst/$f"
+        done
+    done
+done
+```
 
 **新增 optional 块**: 在 `prompts/optional/` 放 `.md`, 默认按文件名排序自动注入. `--no-optional` 跳过, `--extra-prompt FILE` 临时追加.
 

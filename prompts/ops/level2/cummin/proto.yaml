@@ -1,0 +1,43 @@
+# ----------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# ----------------------------------------------------------------------------
+
+operator:
+  name: Cummin
+  category: Reduction
+  difficulty: L2
+  formula: y[i] = min(x[0], x[1], ..., x[i]) 沿指定轴
+  description: 计算输入张量中的累积最小值
+  shape_support: 输入输出shape相同
+  attrs:
+  - name: dim
+    type: int64
+    description: 计算累积最小值的轴
+    required: true
+  inputs:
+  - name: input
+    description: 输入张量
+    dtype:
+    - float16
+    - float32
+    - int32
+    - bfloat16
+  outputs:
+  - name: values
+    description: 累积最小值张量，shape 与 input 相同，dtype 与 input 相同
+    dtype:
+    - float16
+    - float32
+    - int32
+    - bfloat16
+  - name: indices
+    description: 累积最小值对应的索引张量，shape 与 input 相同，dtype 为 int64
+    dtype:
+    - int64
+  schema: cummin(Tensor input, int dim) -> (Tensor values, Tensor indices)
