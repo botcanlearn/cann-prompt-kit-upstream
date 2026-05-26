@@ -136,10 +136,12 @@ def submit_and_wait_sync(
         time.sleep(poll_interval)
 
     try:
-        result = _http_get(f"{base}/api/v1/jobs/{job_id}/result")
+        envelope = _http_get(f"{base}/api/v1/jobs/{job_id}/result")
     except (urllib.error.URLError, OSError) as e:
         return EvalVerdict(job_id=job_id, op=op, error=f"fetch result failed: {type(e).__name__}: {e}")
 
+    # /api/v1/jobs/<id>/result 返回顶层是 {job, result}, ops 在 result.ops; 也兼容直接 {ops}
+    result = envelope.get("result", envelope) if isinstance(envelope, dict) else {}
     ops = result.get("ops", []) or []
     op_result = ops[0] if ops else {}
     return EvalVerdict(

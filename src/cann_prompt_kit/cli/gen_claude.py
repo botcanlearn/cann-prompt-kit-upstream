@@ -190,7 +190,8 @@ def main() -> None:
                         help="输出子目录名, 区分实验")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=1500,
-                        help="单 op 超时秒数, 默认 1500")
+                        help="单 op 的 SDK 总超时秒, 默认 1500; --with-device 建议提到 3600+ "
+                             "(每次 try ~3-5 分钟含 perf, 5 次 + thinking + wiki 容易超 1500)")
     parser.add_argument("--with-wiki", action="store_true",
                         help="启用 AscendC Kernel Wiki 检索 (默认 --wiki-mode skill)")
     parser.add_argument("--wiki-mode", choices=("skill", "local"), default="skill")
