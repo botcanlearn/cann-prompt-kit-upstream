@@ -21,7 +21,7 @@ pip install -e .[all]
 |---|---|---|
 | **CC 单轮** (claude SDK, 直接 prompt → submit, 无迭代) | `cpk-gen-claude --ops sigmoid --model-name cc-baseline` | `output/cc-baseline/claude/run0/sigmoid.txt` |
 | **CC 多轮 (带 wiki)** (模型多次查 wiki → 再 submit) | `cpk-gen-claude --ops sigmoid --with-wiki --model-name cc-wiki` | `output/cc-wiki/claude/run0/sigmoid.txt` |
-| **CC 多轮 (带 wiki + 上板反馈)** (模型 try_kernel 跑真机 N 次 → 修 → submit) | `cpk-gen-claude --ops sigmoid --with-wiki --with-device --alias my-exp --model-name cc-wiki-device` | `output/cc-wiki-device/claude/run0/sigmoid.txt` |
+| **CC 多轮 (带 wiki + 上板反馈)** (模型 try_kernel 跑真机 N 次 → 修 → submit) | `cpk-gen-claude --ops sigmoid --with-wiki --with-device --model-name cc-wiki-device` | `output/cc-wiki-device/claude/run0/sigmoid.txt` |
 | **API 单轮** (vllm / qwen / 任意 OpenAI 兼容, stdout 直出, 不带多轮) | `cpk-gen-openai --ops sigmoid --model qwen3-coder --model-name qwen3-coder-baseline` | `output/qwen3-coder-baseline/openai/run0/sigmoid.txt` |
 
 > API 路径只做单轮 — qwen 等本地模型主要做一发出全部源码的能力评估; 多轮迭代留给 claude SDK 路径.
@@ -58,12 +58,13 @@ cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local --model-name cc-wiki-
 # 模型可调 try_kernel 工具最多 N 次, 拿真实 NPU verdict 后修代码再 try, 最终 submit
 cpk-gen-claude --ops sigmoid --with-wiki \
     --with-device --device-iterations 5 \
-    --alias my-experiment --device-id 0 \
+    --device-id 0 \
     --model-name cc-wiki-device
 # 远端 eval URL: --device-eval-url http://<host>:8765 或 env CANN_EVAL_URL
 ```
 
-`--with-device` 必须传 `--alias` (cann-eval-web group key, 同 alias 同 op 自动 v0/v1/v2 递增).
+`--alias` 是 cann-eval-web 的 group key (`<alias>::<op>` 同 group 自动 v0/v1/v2 递增, web 历史按 alias 筛).
+不传则 fallback 到 `--model-name` (大多数情况两者就该同名, 实验追踪一致).
 `--device-iterations` 默认 5 (一次 try ≈ 1-3 分钟含 perf).
 metrics.jsonl 落每次 try 的 verdict / case_pass / case_total / job_id, 便于事后分析.
 

@@ -208,7 +208,8 @@ def main() -> None:
                         default=os.environ.get("CANN_EVAL_URL", "http://localhost:8765"),
                         help="cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 http://localhost:8765")
     parser.add_argument("--alias", default=None,
-                        help="cann-eval-web alias (--with-device 必填; 决定 group_id 用作多版本 tracking)")
+                        help="cann-eval-web alias (--with-device 用; 不传则 fallback 到 --model-name. "
+                             "决定 cann-eval-web group_id 用作多版本 tracking)")
     parser.add_argument("--device-id", type=int, default=0,
                         help="cann-eval-web 提交时占用的 NPU 卡号 (0-15), 默认 0")
     parser.add_argument("--device-poll-interval", type=float, default=5.0,
@@ -218,8 +219,10 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    # --alias fallback 到 --model-name (大多数情况两者就该同名, 避免传两个)
     if args.with_device and not args.alias:
-        raise SystemExit("[ERROR] --with-device 必须同时传 --alias (作为 cann-eval-web group key)")
+        args.alias = args.model_name
+        print(f"[INFO] --alias 未传, fallback 到 --model-name '{args.alias}'")
 
     print(f"Model     : {args.model_name}")
     print(f"Ops ({len(args.ops)}) : {args.ops}")
