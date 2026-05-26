@@ -110,6 +110,7 @@ def _make_kernel_server(
         async def try_kernel(args: dict[str, Any]) -> dict[str, Any]:
             tc = capture.get("try_count", 0)
             if tc >= max_device_iters:
+                print(f"[TRY {tc + 1}] 达上限 {max_device_iters}, 拒绝", flush=True)
                 return {
                     "content": [{"type": "text", "text":
                         f"try_kernel 调用次数已达上限 ({max_device_iters}). "
@@ -117,11 +118,14 @@ def _make_kernel_server(
                     }],
                     "isError": True,
                 }
-            capture["try_count"] = tc + 1
+            attempt = tc + 1
+            capture["try_count"] = attempt
             fields = {k: args[k] for k in EXPECTED_FIELDS}
+            print(f"[TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...", flush=True)
             try:
-                verdict = await device_eval_callback(fields, tc + 1)
+                verdict = await device_eval_callback(fields, attempt)
             except Exception as e:  # noqa: BLE001
+                print(f"[TRY {attempt}/{max_device_iters}] FAIL (client error): {type(e).__name__}: {e}", flush=True)
                 return {
                     "content": [{"type": "text", "text":
                         f"try_kernel 调用 eval 服务失败: {type(e).__name__}: {e}. "
@@ -131,7 +135,7 @@ def _make_kernel_server(
                 }
             # 落到 capture 里给主流程汇总
             capture.setdefault("try_verdicts", []).append({
-                "attempt": tc + 1,
+                "attempt": attempt,
                 "verdict": getattr(verdict, "verdict", "unknown"),
                 "case_pass": getattr(verdict, "case_pass", 0),
                 "case_total": getattr(verdict, "case_total", 0),
@@ -140,7 +144,22 @@ def _make_kernel_server(
                 "error": getattr(verdict, "error", None),
             })
             remaining = max_device_iters - capture["try_count"]
-            text = _format_verdict_text(verdict, tc + 1, max_device_iters, remaining)
+            # 实时打印上板结果, 不等 query 结束
+            v_err = getattr(verdict, "error", None)
+            if v_err:
+                print(f"[TRY {attempt}/{max_device_iters}] CLIENT-ERR: {v_err} "
+                      f"(剩余 {remaining})", flush=True)
+            else:
+                v = getattr(verdict, "verdict", "unknown")
+                cp = getattr(verdict, "case_pass", 0)
+                ct = getattr(verdict, "case_total", 0)
+                jid = getattr(verdict, "job_id", "")
+                summary = getattr(verdict, "summary", "")[:200]
+                print(f"[TRY {attempt}/{max_device_iters}] {v} cases={cp}/{ct} "
+                      f"job={jid} (剩余 {remaining})", flush=True)
+                if summary and v != "passed":
+                    print(f"          summary: {summary}", flush=True)
+            text = _format_verdict_text(verdict, attempt, max_device_iters, remaining)
             return {"content": [{"type": "text", "text": text}]}
 
         tools.append(try_kernel)

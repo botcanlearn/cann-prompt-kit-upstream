@@ -130,9 +130,9 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
           f"fields_present={result.fields is not None}, "
           f"try_count={result.try_count}")
     if result.try_verdicts:
-        for tv in result.try_verdicts:
-            print(f"       [try {tv['attempt']}] {tv['verdict']} "
-                  f"({tv['case_pass']}/{tv['case_total']}) job={tv['job_id']}")
+        verdicts = [tv['verdict'] for tv in result.try_verdicts]
+        best = max((tv['case_pass'] for tv in result.try_verdicts), default=0)
+        print(f"       try summary: {verdicts}, best case_pass={best}/{result.try_verdicts[-1]['case_total']}")
 
     if result.fields is None:
         if result.raw_text:
@@ -224,6 +224,17 @@ def main() -> None:
     if args.with_device and not args.alias:
         args.alias = args.model_name
         print(f"[INFO] --alias 未传, fallback 到 --model-name '{args.alias}'")
+
+    # --timeout 自适应: --with-device 时, 估算 = 300 (baseline thinking)
+    #                   + device_iterations * (device_eval_timeout + 60s 间隔思考).
+    # "只增不减": 如果用户传的 --timeout 已经更大就保留, 估算大才调高.
+    if args.with_device:
+        estimated = 300 + args.device_iterations * (int(args.device_eval_timeout) + 60)
+        if estimated > args.timeout:
+            print(f"[INFO] --timeout {args.timeout}s < 自适应估算 {estimated}s "
+                  f"({args.device_iterations} 次 try * {int(args.device_eval_timeout) + 60}s "
+                  f"+ 300s baseline). 自动调高到 {estimated}s.")
+            args.timeout = estimated
 
     print(f"Model     : {args.model_name}")
     print(f"Ops ({len(args.ops)}) : {args.ops}")
