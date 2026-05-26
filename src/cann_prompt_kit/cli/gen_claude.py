@@ -16,7 +16,9 @@ from cann_prompt_kit.adapters.claude_sdk import (
     render_kernel_text,
     run_generation,
 )
+from cann_prompt_kit.eval_client import EvalVerdict, submit_and_wait
 from cann_prompt_kit.prompt import build_prompt
+from cann_prompt_kit.prompt.loader import load_md, render_template
 from cann_prompt_kit.wiki import wiki_prompt_parts
 
 # root 跑 FastMCP / Claude Code skill 沙箱需要这个 env, 否则启动期报错.
@@ -42,8 +44,9 @@ def _sanity_check(text: str) -> list[str]:
 
 
 def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
-                         include_optional: bool, extra_prompts: list[str]) -> str:
-    """base prompt (含 mcp_submit_tool directive + optional + extra) + 可选 wiki preamble/suffix."""
+                         include_optional: bool, extra_prompts: list[str],
+                         with_device: bool, max_device_iters: int) -> str:
+    """base prompt + 可选 wiki preamble/suffix + 可选 device loop directive."""
     base = build_prompt(
         op,
         directive="mcp_submit_tool",
@@ -56,14 +59,37 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         parts.append(preamble)
         parts.append("\n\n---\n\n")
     parts.append(base)
+    if with_device:
+        # 在 base prompt 末尾追加 device loop directive (告诉模型 try_kernel 工具用法 + N 次上限)
+        device_md = render_template(
+            load_md("fixed/directives/device_loop"),
+            max_iters=str(max_device_iters),
+        )
+        parts.append("\n\n---\n\n")
+        parts.append(device_md)
     if with_wiki:
         _, suffix, _ = wiki_prompt_parts(wiki_mode)
         parts.append(suffix)
     return "".join(parts)
 
 
+def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
+                         poll_interval: float, eval_timeout: float):
+    """返回 (fields, attempt) → Awaitable[EvalVerdict] callback,
+    给 adapter 的 try_kernel 工具调."""
+    async def cb(fields: dict[str, str], attempt: int) -> EvalVerdict:
+        txt = render_kernel_text(fields)
+        return await submit_and_wait(
+            eval_url, op, txt,
+            alias=alias, device_id=device_id,
+            poll_interval=poll_interval, timeout=eval_timeout,
+        )
+    return cb
+
+
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
-                       with_wiki: bool, wiki_mode: str) -> None:
+                       with_wiki: bool, wiki_mode: str,
+                       device_callback=None, max_device_iters: int = 0) -> None:
     out_path = out_dir / f"{op}.txt"
     if out_path.exists():
         print(f"[INFO] {op}: already generated at {out_path}, skip")
@@ -76,8 +102,11 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         extra_allowed = allowed
         enable_skills = (wiki_mode == "skill")
 
+    dev_tag = ""
+    if device_callback is not None:
+        dev_tag = f", device_loop(max={max_device_iters})"
     print(f"[INFO] {op}: invoking SDK (prompt_len={len(prompt)}, "
-          f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''})")
+          f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''}{dev_tag})")
     start = time.time()
     result = await run_generation(
         prompt=prompt,
@@ -86,6 +115,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         cwd=str(REPO_ROOT),
         extra_allowed_tools=extra_allowed,
         enable_skills=enable_skills,
+        device_eval_callback=device_callback,
+        max_device_iters=max_device_iters,
     )
     elapsed = time.time() - start
 
@@ -95,7 +126,12 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         print(f"[WARN] {op}: {result.error}")
     print(f"[INFO] {op}: done in {elapsed:.1f}s, turns={result.num_turns}, "
           f"cost=${result.cost_usd:.4f}, limit={result.limit_hit}, "
-          f"fields_present={result.fields is not None}")
+          f"fields_present={result.fields is not None}, "
+          f"try_count={result.try_count}")
+    if result.try_verdicts:
+        for tv in result.try_verdicts:
+            print(f"       [try {tv['attempt']}] {tv['verdict']} "
+                  f"({tv['case_pass']}/{tv['case_total']}) job={tv['job_id']}")
 
     if result.fields is None:
         if result.raw_text:
@@ -124,10 +160,20 @@ async def _run_all(args: argparse.Namespace) -> None:
                     wiki_mode=args.wiki_mode,
                     include_optional=not args.no_optional,
                     extra_prompts=args.extra_prompt or [],
+                    with_device=args.with_device,
+                    max_device_iters=args.device_iterations,
                 )
+                device_cb = None
+                if args.with_device:
+                    device_cb = make_device_callback(
+                        args.device_eval_url, op, args.alias, args.device_id,
+                        args.device_poll_interval, args.device_eval_timeout,
+                    )
                 await generate_one(prompt, out_dir, op,
                                    timeout=args.timeout,
-                                   with_wiki=args.with_wiki, wiki_mode=args.wiki_mode)
+                                   with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
+                                   device_callback=device_cb,
+                                   max_device_iters=args.device_iterations)
             except Exception as e:
                 print(f"[ERROR] {op}: {type(e).__name__}: {e}")
 
@@ -150,13 +196,35 @@ def main() -> None:
                         help="跳过 prompts/optional/*.md 注入")
     parser.add_argument("--extra-prompt", nargs="*", default=None,
                         help="临时追加 md 文件路径 (可多个), 不动 prompts/optional/")
+    parser.add_argument("--with-device", action="store_true",
+                        help="启用上板反馈 loop (经 cann-eval-web 跑 try_kernel)")
+    parser.add_argument("--device-iterations", type=int, default=5,
+                        help="try_kernel 上限次数, 默认 5")
+    parser.add_argument("--device-eval-url",
+                        default=os.environ.get("CANN_EVAL_URL", "http://localhost:8765"),
+                        help="cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 http://localhost:8765")
+    parser.add_argument("--alias", default=None,
+                        help="cann-eval-web alias (--with-device 必填; 决定 group_id 用作多版本 tracking)")
+    parser.add_argument("--device-id", type=int, default=0,
+                        help="cann-eval-web 提交时占用的 NPU 卡号 (0-15), 默认 0")
+    parser.add_argument("--device-poll-interval", type=float, default=5.0,
+                        help="轮询 cann-eval-web job status 间隔秒, 默认 5")
+    parser.add_argument("--device-eval-timeout", type=float, default=600.0,
+                        help="单次 try_kernel 等待 eval 完成超时秒, 默认 600 (10 分钟)")
 
     args = parser.parse_args()
+
+    if args.with_device and not args.alias:
+        raise SystemExit("[ERROR] --with-device 必须同时传 --alias (作为 cann-eval-web group key)")
+
     print(f"Model     : {args.model_name}")
     print(f"Ops ({len(args.ops)}) : {args.ops}")
     print(f"Runs      : {args.runs}")
     print(f"Timeout   : {args.timeout}s")
     print(f"With Wiki : {args.with_wiki}" + (f" ({args.wiki_mode})" if args.with_wiki else ""))
+    print(f"With Device: {args.with_device}" +
+          (f" (max_iters={args.device_iterations}, eval={args.device_eval_url}, "
+           f"alias={args.alias}, device_id={args.device_id})" if args.with_device else ""))
     print(f"Optional  : {'OFF' if args.no_optional else 'ON'}"
           f"{' + ' + str(len(args.extra_prompt)) + ' extra' if args.extra_prompt else ''}")
 

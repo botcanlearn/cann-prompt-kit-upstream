@@ -8,9 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -30,9 +30,10 @@ from claude_agent_sdk import (
 
 EXPECTED_FIELDS = ("kernel_src", "launch_h_src", "plugin_src", "cmake_src")
 SUBMIT_TOOL_QUALIFIED = "mcp__kernel__submit_kernel_4string"
+TRY_TOOL_QUALIFIED = "mcp__kernel__try_kernel"
 
-# SUBMIT_TOOL_DIRECTIVE 文本在 prompts/fixed/directives/mcp_submit_tool.md;
-# assembler 在 directive='mcp_submit_tool' 时自动注入到 prompt 末尾.
+# directive 文本在 prompts/fixed/directives/{mcp_submit_tool,device_loop}.md;
+# assembler 注入到 prompt 末尾.
 
 
 @dataclass
@@ -45,6 +46,8 @@ class KernelResult:
     limit_hit: bool = False
     error: str | None = None
     raw_text: str = ""
+    try_count: int = 0                                  # try_kernel 调用次数 (--with-device 时)
+    try_verdicts: list[dict[str, Any]] = field(default_factory=list)  # 每次 try 的 verdict 摘要
 
 
 _LIMIT_SUBTYPES = {"error_max_budget_usd", "error_max_turns", "error_rate_limit"}
@@ -60,20 +63,102 @@ def _is_limit_signal(msg: Any) -> bool:
     return False
 
 
-def _make_kernel_server(capture: dict[str, Any]):
+def _make_kernel_server(
+    capture: dict[str, Any],
+    *,
+    device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
+    max_device_iters: int = 0,
+):
+    """Build the in-process MCP server. 当 device_eval_callback 提供时多注册一个
+    try_kernel 工具, 同时给 submit_kernel_4string 加 "必须先 try 一次" 硬门槛.
+    """
     schema = {name: str for name in EXPECTED_FIELDS}
 
     @tool(
         "submit_kernel_4string",
         "Submit the 4 cann-bench direct-launch source files for this operator. "
-        "Call exactly once with all 4 fields filled in.",
+        "Call exactly once with all 4 fields filled in." +
+        (f" NOTE: --with-device 已开启, submit 之前必须先至少调用一次 try_kernel."
+         if device_eval_callback is not None else ""),
         schema,
     )
     async def submit_kernel_4string(args: dict[str, Any]) -> dict[str, Any]:
+        # device 模式硬门槛: 一次 try_kernel 都没调过就 submit → 拒绝
+        if device_eval_callback is not None and capture.get("try_count", 0) == 0:
+            return {
+                "content": [{"type": "text", "text":
+                    "提交被拒绝: --with-device 模式下, 你必须先调用至少一次 "
+                    "`try_kernel` 在真实 NPU 上验证 compile + correctness 再 submit. "
+                    "请先 try_kernel, 根据反馈确认 verdict=passed (或已尽力迭代) 后再 submit."
+                }],
+                "isError": True,
+            }
         capture["fields"] = {k: args[k] for k in EXPECTED_FIELDS}
         return {"content": [{"type": "text", "text": "ok"}]}
 
-    return create_sdk_mcp_server(name="kernel", version="1.0.0", tools=[submit_kernel_4string])
+    tools = [submit_kernel_4string]
+
+    if device_eval_callback is not None:
+        @tool(
+            "try_kernel",
+            f"Try the 4-string kernel on real NPU via cann-eval-web "
+            f"(compile + correctness + perf, ~1-3min/call). "
+            f"Returns verdict / case_pass / case_total / summary. "
+            f"Max {max_device_iters} calls. Iterate, then submit_kernel_4string.",
+            schema,
+        )
+        async def try_kernel(args: dict[str, Any]) -> dict[str, Any]:
+            tc = capture.get("try_count", 0)
+            if tc >= max_device_iters:
+                return {
+                    "content": [{"type": "text", "text":
+                        f"try_kernel 调用次数已达上限 ({max_device_iters}). "
+                        f"请立即调 submit_kernel_4string 提交当前最佳版本."
+                    }],
+                    "isError": True,
+                }
+            capture["try_count"] = tc + 1
+            fields = {k: args[k] for k in EXPECTED_FIELDS}
+            try:
+                verdict = await device_eval_callback(fields, tc + 1)
+            except Exception as e:  # noqa: BLE001
+                return {
+                    "content": [{"type": "text", "text":
+                        f"try_kernel 调用 eval 服务失败: {type(e).__name__}: {e}. "
+                        f"剩余次数 {max_device_iters - capture['try_count']}."
+                    }],
+                    "isError": True,
+                }
+            # 落到 capture 里给主流程汇总
+            capture.setdefault("try_verdicts", []).append({
+                "attempt": tc + 1,
+                "verdict": getattr(verdict, "verdict", "unknown"),
+                "case_pass": getattr(verdict, "case_pass", 0),
+                "case_total": getattr(verdict, "case_total", 0),
+                "job_id": getattr(verdict, "job_id", ""),
+                "summary": getattr(verdict, "summary", ""),
+                "error": getattr(verdict, "error", None),
+            })
+            remaining = max_device_iters - capture["try_count"]
+            text = _format_verdict_text(verdict, tc + 1, max_device_iters, remaining)
+            return {"content": [{"type": "text", "text": text}]}
+
+        tools.append(try_kernel)
+
+    return create_sdk_mcp_server(name="kernel", version="1.0.0", tools=tools)
+
+
+def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) -> str:
+    """模型可读的 try_kernel 反馈文案."""
+    if getattr(verdict, "error", None):
+        return (f"try_kernel attempt {attempt}/{max_iters}: client error: {verdict.error}. "
+                f"剩余 {remaining} 次, 修后再 try, 或直接 submit.")
+    return (
+        f"try_kernel attempt {attempt}/{max_iters}: "
+        f"verdict={verdict.verdict}, cases {verdict.case_pass}/{verdict.case_total} passed. "
+        f"job_id={verdict.job_id}. summary: {verdict.summary or '(empty)'}. "
+        f"剩余 {remaining} 次."
+    )
 
 
 async def run_generation(
@@ -84,15 +169,22 @@ async def run_generation(
     cwd: str | None = None,
     extra_allowed_tools: list[str] | None = None,
     enable_skills: bool = False,
+    device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
+    max_device_iters: int = 0,
 ) -> KernelResult:
-    """Single-shot claude SDK generation (no on-device loop).
+    """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
     enable_skills=True 时让 SDK 从 `<cwd>/.claude/skills/` 发现并加载 skill.
+    device_eval_callback 非 None 时多注册 try_kernel 工具 + submit 硬门槛.
     """
     capture: dict[str, Any] = {}
-    server = _make_kernel_server(capture)
+    server = _make_kernel_server(capture,
+                                 device_eval_callback=device_eval_callback,
+                                 max_device_iters=max_device_iters)
 
     allowed_tools = [SUBMIT_TOOL_QUALIFIED]
+    if device_eval_callback is not None:
+        allowed_tools.append(TRY_TOOL_QUALIFIED)
     if extra_allowed_tools:
         allowed_tools = allowed_tools + list(extra_allowed_tools)
 
@@ -141,6 +233,8 @@ async def run_generation(
     result.raw_text = "".join(text_chunks)
     if "fields" in capture:
         result.fields = capture["fields"]
+    result.try_count = capture.get("try_count", 0)
+    result.try_verdicts = capture.get("try_verdicts", [])
     return result
 
 
@@ -169,6 +263,8 @@ def append_metric(out_dir: str | Path, result: KernelResult) -> None:
         "limit_hit": result.limit_hit,
         "error": result.error,
         "fields_present": result.fields is not None,
+        "try_count": result.try_count,
+        "try_verdicts": result.try_verdicts,
     }
     path = Path(out_dir) / "metrics.jsonl"
     with path.open("a", encoding="utf-8") as f:

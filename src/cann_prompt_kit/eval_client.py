@@ -1,0 +1,172 @@
+"""HTTP client for cann-eval-web /api/v1/{submit, jobs, jobs/.../result}.
+
+用 stdlib urllib + asyncio.to_thread (避免引入 httpx/aiohttp 依赖). 为 try_kernel
+loop 提供 async submit + 轮询. cann-eval-web 部署见 cann-evel-web/README.md.
+
+Contract:
+  POST /api/v1/submit  multipart: files=<op>.txt, device_id=N, alias=S → 202 {job_id, ...}
+  GET  /api/v1/jobs/<id>          → {status, phase, ...}
+  GET  /api/v1/jobs/<id>/result   → {ops: [{verdict, case_pass, case_total, ...}]}
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class EvalVerdict:
+    job_id: str
+    op: str
+    verdict: str = "unknown"        # passed / accuracy_fail / compile_fail / runtime_fail / timeout_fail / anti_hack_fail / eval_aborted
+    case_pass: int = 0
+    case_total: int = 0
+    summary: str = ""                # 摘要 (失败时含关键错文)
+    raw: dict = field(default_factory=dict)
+    error: str | None = None         # client side error (网络 / 解析)
+
+
+def _multipart_encode(fields: dict[str, str], files: dict[str, tuple[str, bytes]]) -> tuple[bytes, str]:
+    """简易 multipart/form-data encoder. files 形如 {field_name: (filename, content)}."""
+    boundary = f"----cpk{int(time.time()*1000)}"
+    lines: list[bytes] = []
+    for name, val in fields.items():
+        lines.append(f"--{boundary}".encode())
+        lines.append(f'Content-Disposition: form-data; name="{name}"'.encode())
+        lines.append(b"")
+        lines.append(val.encode("utf-8"))
+    for name, (fname, content) in files.items():
+        lines.append(f"--{boundary}".encode())
+        lines.append(f'Content-Disposition: form-data; name="{name}"; filename="{fname}"'.encode())
+        lines.append(b"Content-Type: text/plain")
+        lines.append(b"")
+        lines.append(content if isinstance(content, bytes) else content.encode("utf-8"))
+    lines.append(f"--{boundary}--".encode())
+    lines.append(b"")
+    body = b"\r\n".join(lines)
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def _http_post_multipart(url: str, fields: dict[str, str], files: dict[str, tuple[str, bytes]],
+                         timeout: float = 30.0) -> dict:
+    body, content_type = _multipart_encode(fields, files)
+    req = urllib.request.Request(url, data=body, method="POST",
+                                  headers={"Content-Type": content_type})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_get(url: str, timeout: float = 30.0) -> dict:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _summarize_op_result(op_result: dict) -> str:
+    """从 result.ops[0] 提取一句给模型看的关键摘要."""
+    parts = []
+    verdict = op_result.get("verdict", "unknown")
+    cp = op_result.get("case_pass", 0)
+    ct = op_result.get("case_total", 0)
+    parts.append(f"verdict={verdict}, cases {cp}/{ct} passed")
+    # 关键失败信息: backend = cann_bench 时 cases[].error_msg; mkb 时 raw 的 errors
+    raw = op_result.get("raw", {}) or {}
+    if verdict.endswith("_fail") or verdict == "eval_aborted":
+        # cann_bench backend: details.failed_cases[].error_msg
+        details = raw.get("details", {}) or {}
+        failed = details.get("failed_cases", []) or raw.get("failed_cases", []) or []
+        if failed:
+            first = failed[0] if isinstance(failed[0], dict) else {}
+            emsg = first.get("error_msg") or first.get("error") or str(first)
+            parts.append(f"first failure: {emsg[:400]}")
+        # mkb backend: raw.errors
+        errs = raw.get("errors")
+        if errs:
+            parts.append(f"errors: {str(errs)[:400]}")
+        # 顶层 compilation_error / subprocess_failure_reason
+        for k in ("compilation_error", "subprocess_failure_reason", "error_msg"):
+            v = op_result.get(k) or raw.get(k)
+            if v:
+                parts.append(f"{k}: {str(v)[:400]}")
+                break
+    return " | ".join(parts)
+
+
+def submit_and_wait_sync(
+    base_url: str,
+    op: str,
+    txt_content: str,
+    *,
+    alias: str,
+    device_id: int,
+    poll_interval: float = 5.0,
+    timeout: float = 600.0,
+) -> EvalVerdict:
+    """同步版 submit + 轮询. 给 async wrapper 用 asyncio.to_thread 调."""
+    base = base_url.rstrip("/")
+    try:
+        resp = _http_post_multipart(
+            f"{base}/api/v1/submit",
+            fields={"device_id": str(device_id), "alias": alias},
+            files={"files": (f"{op}.txt", txt_content)},
+        )
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+        return EvalVerdict(job_id="", op=op, error=f"submit failed: {type(e).__name__}: {e}")
+
+    job_id = resp.get("job_id", "")
+    if not job_id:
+        return EvalVerdict(job_id="", op=op, error=f"submit returned no job_id: {resp}")
+
+    deadline = time.time() + timeout
+    while True:
+        try:
+            status = _http_get(f"{base}/api/v1/jobs/{job_id}")
+        except (urllib.error.URLError, OSError) as e:
+            return EvalVerdict(job_id=job_id, op=op, error=f"poll failed: {type(e).__name__}: {e}")
+        st = status.get("status")
+        if st in ("done", "failed"):
+            break
+        if time.time() > deadline:
+            return EvalVerdict(job_id=job_id, op=op, error=f"poll timeout after {timeout}s")
+        time.sleep(poll_interval)
+
+    try:
+        result = _http_get(f"{base}/api/v1/jobs/{job_id}/result")
+    except (urllib.error.URLError, OSError) as e:
+        return EvalVerdict(job_id=job_id, op=op, error=f"fetch result failed: {type(e).__name__}: {e}")
+
+    ops = result.get("ops", []) or []
+    op_result = ops[0] if ops else {}
+    return EvalVerdict(
+        job_id=job_id,
+        op=op,
+        verdict=op_result.get("verdict", "unknown"),
+        case_pass=op_result.get("case_pass", 0),
+        case_total=op_result.get("case_total", 0),
+        summary=_summarize_op_result(op_result),
+        raw=op_result,
+    )
+
+
+async def submit_and_wait(
+    base_url: str,
+    op: str,
+    txt_content: str,
+    *,
+    alias: str,
+    device_id: int,
+    poll_interval: float = 5.0,
+    timeout: float = 600.0,
+) -> EvalVerdict:
+    """Async wrapper. 用 asyncio.to_thread 跑同步实现, 避免阻塞 SDK event loop."""
+    return await asyncio.to_thread(
+        submit_and_wait_sync,
+        base_url, op, txt_content,
+        alias=alias, device_id=device_id,
+        poll_interval=poll_interval, timeout=timeout,
+    )

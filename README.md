@@ -40,6 +40,21 @@ ls .claude/skills/ && cat .mcp.json
 
 `.claude/` 和 `.mcp.json` 在 `.gitignore`, 不入仓 — 每个 clone 自己跑一次 `cpk-setup-wiki`.
 
+**`--with-device` 上板反馈 loop** (cann-eval-web 必须先在 8765 跑起来):
+
+```bash
+# cann-eval-web 部署见 ../cann-evel-web/README.md (agent 角色, 端口 8765)
+# 跑生成: 模型可调 try_kernel 工具最多 N 次, 拿真实 NPU verdict 后修代码再 try, 最终 submit
+cpk-gen-claude --ops sigmoid --with-wiki \
+    --with-device --device-iterations 5 \
+    --alias my-experiment --device-id 0
+# 远端 eval URL 改: --device-eval-url http://<host>:8765 或 env CANN_EVAL_URL
+```
+
+`--with-device` 必须传 `--alias` (cann-eval-web group key, 同 alias 同 op 自动 v0/v1/v2 递增).
+`--device-iterations` 默认 5 (一次 try ≈ 1-3 分钟含 perf, 调高了等待时间长).
+metrics.jsonl 会落每次 try 的 verdict / case_pass / case_total / job_id, 便于事后分析.
+
 ### Qwen / 本地 vllm (OpenAI 兼容, 单轮)
 
 ```bash
@@ -119,6 +134,13 @@ cann-prompt-kit 只负责**生成 .txt**. 落地评测两条路:
 --wiki-mode    {skill,local}     默认 skill
 --no-optional                    跳过 prompts/optional/*.md 注入
 --extra-prompt FILE [...]        临时追加 md 路径 (可多个)
+--with-device                    启用上板反馈 loop (经 cann-eval-web)
+--device-iterations N            try_kernel 上限, 默认 5
+--device-eval-url URL            cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 localhost:8765
+--alias NAME                     cann-eval-web alias (--with-device 必填)
+--device-id N                    cann-eval-web 占的 NPU 卡号 (0-15), 默认 0
+--device-poll-interval SEC       轮询 job status 间隔, 默认 5
+--device-eval-timeout SEC        单次 try_kernel 等 eval 完成的超时, 默认 600
 ```
 
 ### `cpk-gen-openai`
@@ -143,5 +165,7 @@ cann-prompt-kit 只负责**生成 .txt**. 落地评测两条路:
 |---|---|---|
 | `CANN_PROMPT_KIT_DIR` | 仓根 (用 pip install 真装时需要指源仓位置) | 包安装位置往上 3 级 |
 | `CANN_PROMPT_KIT_WIKI_DIR` | local wiki 目录 (--wiki-mode local 用) | `<repo>/../AscendC-Kernel-Wiki/wiki` |
+| `CANN_WIKI_MCP_URL` | wiki MCP server URL (cpk-setup-wiki 用) | `http://localhost:3000/mcp` |
+| `CANN_EVAL_URL` | cann-eval-web base URL (--with-device 用) | `http://localhost:8765` |
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | OpenAI 兼容 endpoint | `http://localhost:8000/v1` / `EMPTY` |
 | `IS_SANDBOX` | FastMCP / Claude skill 沙箱 (root 用户必需) | 启动自动 set `1` |
