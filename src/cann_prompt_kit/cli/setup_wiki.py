@@ -19,7 +19,7 @@ from cann_prompt_kit import REPO_ROOT
 
 SKILL_NAMES = ("cann-ask", "setup-cann-wiki")
 DEFAULT_SKILLS_DIR = REPO_ROOT.parent / "cann-wiki-skills" / "skills" / "wiki"
-DEFAULT_MCP_URL = "http://localhost:8765/mcp"
+DEFAULT_MCP_URL = "http://localhost:3000/mcp"
 
 
 def _link_skill(skills_src_dir: Path, skill_name: str, force: bool) -> str:
