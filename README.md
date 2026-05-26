@@ -15,15 +15,20 @@ pip install -e .[all]
 
 ## 生成
 
-### Claude Code (claude-agent-sdk, 多轮 + MCP 工具)
+3 种典型用法 (业务语义):
 
-```bash
-cpk-gen-claude --ops sigmoid                               # baseline (无 wiki)
-cpk-gen-claude --ops sigmoid --with-wiki                   # 默认 skill 模式 (需 setup, 见下)
-cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local # local wiki 目录 (无外部依赖)
-```
+| 用法 | 命令 |
+|---|---|
+| **CC 单轮** (claude SDK, 直接 prompt → submit, 无迭代) | `cpk-gen-claude --ops sigmoid` |
+| **CC 多轮 (带 wiki)** (模型多次查 wiki → 再 submit) | `cpk-gen-claude --ops sigmoid --with-wiki` |
+| **CC 多轮 (带 wiki + 上板反馈)** (模型 try_kernel 跑真机 N 次 → 修 → submit) | `cpk-gen-claude --ops sigmoid --with-wiki --with-device --alias my-exp` |
+| **API 单轮** (vllm / qwen / 任意 OpenAI 兼容, stdout 直出, 不带多轮) | `cpk-gen-openai --ops sigmoid --model qwen3-coder` |
 
-**`--with-wiki` skill 模式一次性 setup** (起 wiki MCP server 后跑一次):
+> API 路径只做单轮 — qwen 等本地模型主要做一发出全部源码的能力评估; 多轮迭代留给 claude SDK 路径.
+
+下面分别给前置 setup + 跨机 / 远端的扩展用法.
+
+### CC 多轮 (带 wiki) — 一次性 setup
 
 ```bash
 # 本地 MCP server 部署见 ../AscendC-Kernel-Wiki/mcp-server/README.md
@@ -40,22 +45,27 @@ ls .claude/skills/ && cat .mcp.json
 
 `.claude/` 和 `.mcp.json` 在 `.gitignore`, 不入仓 — 每个 clone 自己跑一次 `cpk-setup-wiki`.
 
-**`--with-device` 上板反馈 loop** (cann-eval-web 必须先在 8765 跑起来):
+local 模式 (无外部依赖, 模型用 Read/Glob/Grep 查本地 wiki 目录):
+```bash
+cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local
+```
+
+### CC 多轮 (带 wiki + 上板反馈) — cann-eval-web 必须在 8765 跑起来
 
 ```bash
 # cann-eval-web 部署见 ../cann-evel-web/README.md (agent 角色, 端口 8765)
-# 跑生成: 模型可调 try_kernel 工具最多 N 次, 拿真实 NPU verdict 后修代码再 try, 最终 submit
+# 模型可调 try_kernel 工具最多 N 次, 拿真实 NPU verdict 后修代码再 try, 最终 submit
 cpk-gen-claude --ops sigmoid --with-wiki \
     --with-device --device-iterations 5 \
     --alias my-experiment --device-id 0
-# 远端 eval URL 改: --device-eval-url http://<host>:8765 或 env CANN_EVAL_URL
+# 远端 eval URL: --device-eval-url http://<host>:8765 或 env CANN_EVAL_URL
 ```
 
 `--with-device` 必须传 `--alias` (cann-eval-web group key, 同 alias 同 op 自动 v0/v1/v2 递增).
-`--device-iterations` 默认 5 (一次 try ≈ 1-3 分钟含 perf, 调高了等待时间长).
-metrics.jsonl 会落每次 try 的 verdict / case_pass / case_total / job_id, 便于事后分析.
+`--device-iterations` 默认 5 (一次 try ≈ 1-3 分钟含 perf).
+metrics.jsonl 落每次 try 的 verdict / case_pass / case_total / job_id, 便于事后分析.
 
-### Qwen / 本地 vllm (OpenAI 兼容, 单轮)
+### API 单轮 — vllm / qwen / 任意 OpenAI 兼容 endpoint
 
 ```bash
 export OPENAI_BASE_URL=http://<vllm-host>:8000/v1
