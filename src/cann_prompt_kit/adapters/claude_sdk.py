@@ -125,7 +125,10 @@ def _make_kernel_server(
             try:
                 verdict = await device_eval_callback(fields, attempt)
             except Exception as e:  # noqa: BLE001
+                import traceback
+                tb = traceback.format_exc()
                 print(f"[TRY {attempt}/{max_device_iters}] FAIL (client error): {type(e).__name__}: {e}", flush=True)
+                print(f"          traceback:\n{tb}", flush=True)
                 return {
                     "content": [{"type": "text", "text":
                         f"try_kernel 调用 eval 服务失败: {type(e).__name__}: {e}. "
