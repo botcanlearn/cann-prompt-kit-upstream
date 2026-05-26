@@ -78,9 +78,9 @@ def _suffix_skill() -> str:
     return """
 ---
 重要约束 (必须严格遵守):
-1. 若需 AscendC 领域参考资料, **只能经 `Skill(cann-ask)` 查询**. 禁止直接调 `mcp__cann-wiki__*` 底层工具. 查阅完成后, 一次性生成完整答案, 不能多轮迭代.
+1. 若需 AscendC 领域参考资料, **只能经 `Skill(cann-ask)` 查询**. 禁止直接调 `mcp__cann-wiki__*` 底层工具. 查阅可以多轮, 但最终提交方式由 OUTPUT DIRECTIVE 段决定.
 2. 你不能进行上板/编译测试, 只能依赖自身的 LLM 能力, 上下文, 和 wiki 参考信息进行推理.
-3. 完整生成内容直接输出到 stdout, 不要保存或写入任何文件.
+3. 不要在 wiki 查阅之外保存或写入任何文件 (除了 OUTPUT DIRECTIVE 要求的提交动作).
 """
 
 
@@ -88,9 +88,9 @@ def _suffix_local(wiki_dir: Path) -> str:
     return f"""
 ---
 重要约束 (必须严格遵守):
-1. 可以使用 Read/Glob/Grep 查阅本地 wiki ({wiki_dir}) 中的参考资料, 不能调用其他工具. 查阅完成后一次性生成完整答案, 不能多轮迭代.
+1. 可以使用 Read/Glob/Grep 查阅本地 wiki ({wiki_dir}) 中的参考资料, 不能调用其他工具. 查阅可以多轮, 但最终提交方式由 OUTPUT DIRECTIVE 段决定.
 2. 你不能进行上板/编译测试, 只能依赖自身的 LLM 能力, 上下文, 和 wiki 参考信息进行推理.
-3. 完整生成内容直接输出到 stdout, 不要保存或写入任何文件.
+3. 不要在 wiki 查阅之外保存或写入任何文件 (除了 OUTPUT DIRECTIVE 要求的提交动作).
 """
 
 

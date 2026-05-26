@@ -18,10 +18,27 @@ pip install -e .[all]
 ### Claude Code (claude-agent-sdk, 多轮 + MCP 工具)
 
 ```bash
-cpk-gen-claude --ops sigmoid                               # baseline
-cpk-gen-claude --ops sigmoid --with-wiki                   # 默认 skill 模式
-cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local # local wiki 目录
+cpk-gen-claude --ops sigmoid                               # baseline (无 wiki)
+cpk-gen-claude --ops sigmoid --with-wiki                   # 默认 skill 模式 (需 setup, 见下)
+cpk-gen-claude --ops sigmoid --with-wiki --wiki-mode local # local wiki 目录 (无外部依赖)
 ```
+
+**`--with-wiki` skill 模式一次性 setup** (起 wiki MCP server 后跑一次):
+
+```bash
+# 远端 MCP server 部署见 ../AscendC-Kernel-Wiki/mcp-server/README.md
+# 一键配 .claude/skills/cann-ask 软链 + .mcp.json (默认指 localhost:8765)
+cpk-setup-wiki
+
+# 远端 wiki server 改 URL:
+cpk-setup-wiki --mcp-url http://<wiki-host>:8765/mcp --force
+# 或者 env CANN_WIKI_MCP_URL=http://<wiki-host>:8765/mcp cpk-setup-wiki
+
+# 验证软链 + .mcp.json
+ls .claude/skills/ && cat .mcp.json
+```
+
+`.claude/` 和 `.mcp.json` 在 `.gitignore`, 不入仓 — 每个 clone 自己跑一次 `cpk-setup-wiki`.
 
 ### Qwen / 本地 vllm (OpenAI 兼容, 单轮)
 
