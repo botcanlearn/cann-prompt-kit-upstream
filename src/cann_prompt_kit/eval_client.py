@@ -68,33 +68,44 @@ def _http_get(url: str, timeout: float = 30.0) -> dict:
 
 
 def _summarize_op_result(op_result: dict) -> str:
-    """从 result.ops[0] 提取一句给模型看的关键摘要."""
-    parts = []
-    verdict = op_result.get("verdict", "unknown")
-    cp = op_result.get("case_pass", 0)
-    ct = op_result.get("case_total", 0)
-    parts.append(f"verdict={verdict}, cases {cp}/{ct} passed")
-    # 关键失败信息: backend = cann_bench 时 cases[].error_msg; mkb 时 raw 的 errors
-    raw = op_result.get("raw", {}) or {}
-    if verdict.endswith("_fail") or verdict == "eval_aborted":
-        # cann_bench backend: details.failed_cases[].error_msg
-        details = raw.get("details", {}) or {}
-        failed = details.get("failed_cases", []) or raw.get("failed_cases", []) or []
-        if failed:
-            first = failed[0] if isinstance(failed[0], dict) else {}
-            emsg = first.get("error_msg") or first.get("error") or str(first)
-            parts.append(f"first failure: {emsg[:400]}")
-        # mkb backend: raw.errors
-        errs = raw.get("errors")
-        if errs:
-            parts.append(f"errors: {str(errs)[:400]}")
-        # 顶层 compilation_error / subprocess_failure_reason
-        for k in ("compilation_error", "subprocess_failure_reason", "error_msg"):
-            v = op_result.get(k) or raw.get(k)
-            if v:
-                parts.append(f"{k}: {str(v)[:400]}")
-                break
-    return " | ".join(parts)
+    """从 result.ops[0] 提取一句给模型看的关键摘要.
+
+    cann-eval-web 给每个 op 已经聚合了 first_error / summary 字段, 优先用. 兜底
+    扫 raw.cases 找第一个 status=='failed' 的 error_msg (cann_bench backend 形态).
+    用 try/except 包整段, 任何异常都不该 break try_kernel 工具.
+    """
+    parts: list[str] = []
+    try:
+        verdict = op_result.get("verdict", "unknown")
+        cp = op_result.get("case_pass", 0)
+        ct = op_result.get("case_total", 0)
+        parts.append(f"verdict={verdict}, cases {cp}/{ct} passed")
+        if verdict == "passed":
+            return " | ".join(parts)
+
+        # 优先用 cann-eval-web 聚合好的 first_error / summary
+        first_err = op_result.get("first_error") or op_result.get("summary")
+        if first_err:
+            parts.append(f"first_error: {str(first_err)[:400]}")
+
+        # 兜底扫 raw.cases 找第一个失败 case 的 error_msg (cann_bench backend)
+        raw = op_result.get("raw") or {}
+        if isinstance(raw, dict):
+            cases = raw.get("cases") or []
+            if isinstance(cases, list):
+                for c in cases:
+                    if isinstance(c, dict) and c.get("status") == "failed":
+                        emsg = c.get("error_msg") or c.get("error")
+                        if emsg:
+                            parts.append(f"case[{c.get('case_id', '?')}] error: {str(emsg)[:400]}")
+                            break
+            # MKB backend 兜底
+            errs = raw.get("errors")
+            if errs:
+                parts.append(f"errors: {str(errs)[:400]}")
+    except Exception as e:  # noqa: BLE001 - summary 异常不该 break try_kernel
+        parts.append(f"(summary error: {type(e).__name__}: {e})")
+    return " | ".join(parts) or "(empty)"
 
 
 def submit_and_wait_sync(
