@@ -183,6 +183,11 @@ def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) 
     )
 
 
+class StalledError(Exception):
+    """SDK 长时间无 stream 消息 — claude-agent-sdk 跟 claude CLI 子进程之间
+    stdin/stdout 桥死锁的典型症状. 用 stall_timeout 看门狗触发, 上层 kill 重跑."""
+
+
 async def run_generation(
     prompt: str,
     op: str,
@@ -193,11 +198,15 @@ async def run_generation(
     enable_skills: bool = False,
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
+    stall_timeout: float = 900.0,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
     enable_skills=True 时让 SDK 从 `<cwd>/.claude/skills/` 发现并加载 skill.
     device_eval_callback 非 None 时多注册 try_kernel 工具 + submit 硬门槛.
+    stall_timeout: 单条 SDK stream 消息间最大允许间隔, 默认 900s. 超时视为死锁
+        (典型 try_kernel ≈ 660s + 思考间隔, 900s 留一定 margin). 触发后整轮 abort
+        并写 metric.error='stalled: ...'.
     """
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
@@ -224,24 +233,46 @@ async def run_generation(
     start = time.time()
 
     async def _drive() -> None:
-        async for msg in query(prompt=prompt, options=options):
-            if _is_limit_signal(msg):
-                result.limit_hit = True
-            if isinstance(msg, AssistantMessage):
-                for blk in msg.content:
-                    if isinstance(blk, TextBlock):
-                        text_chunks.append(blk.text)
-            elif isinstance(msg, ResultMessage):
-                result.num_turns = msg.num_turns
-                result.cost_usd = msg.total_cost_usd or 0.0
-                result.duration_s = msg.duration_ms / 1000.0
-                if msg.is_error and msg.errors:
-                    result.error = "; ".join(msg.errors)
+        # 看门狗: 每条消息间最多等 stall_timeout 秒, 超时抛 StalledError.
+        # 用手动 __anext__ 包 asyncio.wait_for 而不是 async for, 才能 per-event 超时.
+        agen = query(prompt=prompt, options=options).__aiter__()
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(agen.__anext__(), timeout=stall_timeout)
+                except asyncio.TimeoutError:
+                    raise StalledError(
+                        f"no SDK stream event for {stall_timeout}s"
+                    )
+                except StopAsyncIteration:
+                    break
+                if _is_limit_signal(msg):
+                    result.limit_hit = True
+                if isinstance(msg, AssistantMessage):
+                    for blk in msg.content:
+                        if isinstance(blk, TextBlock):
+                            text_chunks.append(blk.text)
+                elif isinstance(msg, ResultMessage):
+                    result.num_turns = msg.num_turns
+                    result.cost_usd = msg.total_cost_usd or 0.0
+                    result.duration_s = msg.duration_ms / 1000.0
+                    if msg.is_error and msg.errors:
+                        result.error = "; ".join(msg.errors)
+        finally:
+            # 主动 close async generator → 触发 SDK 内部 cleanup (kill 子 claude CLI).
+            close = getattr(agen, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     try:
         await asyncio.wait_for(_drive(), timeout=timeout)
     except asyncio.TimeoutError:
         result.error = f"timeout after {timeout}s"
+    except StalledError as e:
+        result.error = f"stalled: {e}"
     except CLINotFoundError as e:
         result.error = f"CLINotFoundError: {e}"
     except (CLIConnectionError, CLIJSONDecodeError, ProcessError) as e:

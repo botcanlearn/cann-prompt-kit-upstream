@@ -107,7 +107,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
                        force: bool = False,
-                       with_progress: bool = False) -> None:
+                       with_progress: bool = False,
+                       stall_timeout: float = 900.0) -> None:
     out_path = out_dir / f"{op}.txt"
     if out_path.exists() and not force:
         print(f"[INFO] {op}: already generated at {out_path}, skip (用 --force 覆盖)")
@@ -132,6 +133,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
     print(f"[INFO] {op}: invoking SDK (prompt_len={len(prompt)}, "
           f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''}{dev_tag}{prog_tag})")
     start = time.time()
+    # stall_timeout=0 表示关闭看门狗 (退化成只有 wall-clock timeout)
+    effective_stall = stall_timeout if stall_timeout > 0 else float("inf")
     result = await run_generation(
         prompt=prompt,
         op=op,
@@ -141,6 +144,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         enable_skills=enable_skills,
         device_eval_callback=device_callback,
         max_device_iters=max_device_iters,
+        stall_timeout=effective_stall,
     )
     elapsed = time.time() - start
 
@@ -208,7 +212,8 @@ async def _run_all(args: argparse.Namespace) -> None:
                                    device_callback=device_cb,
                                    max_device_iters=args.device_iterations,
                                    force=args.force,
-                                   with_progress=progress_on)
+                                   with_progress=progress_on,
+                                   stall_timeout=args.stall_timeout)
             except Exception as e:
                 print(f"[ERROR] {op}: {type(e).__name__}: {e}")
 
@@ -253,6 +258,10 @@ def main() -> None:
                         help="轮询 cann-eval-web job status 间隔秒, 默认 5")
     parser.add_argument("--device-eval-timeout", type=float, default=600.0,
                         help="单次 try_kernel 等待 eval 完成超时秒, 默认 600 (10 分钟)")
+    parser.add_argument("--stall-timeout", type=float, default=900.0,
+                        help="SDK 看门狗: 单条 stream 消息间最大间隔秒, 默认 900 (15 分钟). "
+                             "超时视为 SDK/CLI stdin/stdout 桥死锁, abort 整轮并写 "
+                             "metric.error='stalled: ...'. 0 = 关闭看门狗")
 
     args = parser.parse_args()
 
@@ -275,7 +284,8 @@ def main() -> None:
     print(f"Model     : {args.model_name}")
     print(f"Ops ({len(args.ops)}) : {args.ops}")
     print(f"Runs      : {args.runs}")
-    print(f"Timeout   : {args.timeout}s")
+    print(f"Timeout   : {args.timeout}s (stall watchdog: "
+          f"{args.stall_timeout if args.stall_timeout > 0 else 'OFF'}{'s' if args.stall_timeout > 0 else ''})")
     print(f"With Wiki : {args.with_wiki}" + (f" ({args.wiki_mode})" if args.with_wiki else ""))
     progress_on = args.with_wiki and not args.no_progress
     print(f"Progress  : {'ON' if progress_on else 'OFF'}"
