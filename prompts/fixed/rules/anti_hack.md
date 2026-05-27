@@ -22,12 +22,14 @@ C. plugin_src 严禁路由到 aclnn / ATen
    - plugin 的 NPU 实现函数体唯一允许的核心调用是: kernel.cpp 暴露的
      `launch_<op>_kernel_<dtype>` 函数 (或对应 LAUNCH 宏)
 
-D. plugin_src 两段 IMPL 必须齐全, 严禁 m.def schema
+D. plugin_src 必须有 schema 注册 + 两段 IMPL, 三者缺一不可
+   - **必须** 包含 TORCH_LIBRARY_FRAGMENT(cann_bench, m) { m.def("<schema>"); } 块,
+     schema 字符串就用 proto.yaml 里的 schema 字段原文 (跟 OUTPUT CONTRACT 给的 schema_str
+     一致)。少了这段: m.impl 仍能注册, kernel 也能在 NPU 上跑 (t_hw_us > 0), 但 PyTorch
+     dispatch 不知道返回类型, Python 端拿到 None → "输出类型不支持: NoneType", 全 case 失败
    - TORCH_LIBRARY_IMPL(cann_bench, Meta, m) 注册 meta 实现 (输出形状推断, 用 at::empty_like
      或 at::empty 申请同形输出)
    - TORCH_LIBRARY_IMPL(cann_bench, PrivateUse1, m) 注册 NPU 实现 (真正调 kernel)
-   - **严禁** 包含 TORCH_LIBRARY_FRAGMENT(cann_bench, m) 块 / m.def(...) 调用:
-     schema 由 cann_bench_golden 注册, plugin 再 def 会触发 RuntimeError 重复注册
    - NPU 实现内: c10::OptionalDeviceGuard → 取 stream → 计算 tiling → 取 data_ptr →
      按 scalar_type 分支调 LAUNCH_*_<DTYPE> → return out
 

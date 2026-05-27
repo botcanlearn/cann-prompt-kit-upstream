@@ -35,11 +35,10 @@ OUTPUT CONTRACT (严格遵守; 任何偏离即视为生成失败):
       * LAUNCH_{{FUNC_UPPER}}_<DTYPE> 便利宏 (大写)
   - plugin_src:
       * 包含 ATen / torch / torch_npu 头, 以及 "../op_kernel/{{func_name}}_launch.h"
-      * **严禁**写 `TORCH_LIBRARY_FRAGMENT(cann_bench, m) { m.def(...) }` 块。
-        本算子的 schema (`{{schema_str}}`) 已经由 cann_bench_golden 注册, 我们再 def 会
-        在 import 时报 `RuntimeError: Tried to register an operator ... multiple times`。
-        参考 add 示例**有** m.def 是因为 add 是 example-only 不在 golden 里, 真实 tasks/
-        算子不要照抄这一段。
+      * **必须**写 `TORCH_LIBRARY_FRAGMENT(cann_bench, m) { m.def("{{schema_str}}"); }` 块,
+        schema 字符串就用上面这一行原文。**少了这段就出大问题**: m.impl 仍能注册成功,
+        kernel 在 NPU 上照常跑 (报告里 t_hw_us 非零), 但 dispatch 不知道返回类型,
+        Python 端拿到 None → 精度检查器抛 "输出类型不支持: NoneType", 全部 case 失败。
       * TORCH_LIBRARY_IMPL(cann_bench, Meta, m) { m.impl("{{func_name}}", {{func_name}}_meta); }
         → 输出形状推断 (at::empty / at::empty_like)
       * TORCH_LIBRARY_IMPL(cann_bench, PrivateUse1, m) { m.impl("{{func_name}}", {{func_name}}_npu); }
