@@ -82,6 +82,36 @@ vllm 部署见 [VLLM.md](VLLM.md).
 
 `output/<model-name>/<backend>/run<N>/<op>.txt` + 同目录 `metrics.jsonl`.
 
+### 批量跑多个算子 (`scripts/run_eval.sh`)
+
+一个 shell 脚本统一封装 cc + openai 两个 backend, 算子勾选写在脚本顶部 (注释 / 取消注释行) 或命令行覆盖.
+
+```bash
+# CC backend (默认): 走 wiki + 上板反馈 loop
+./scripts/run_eval.sh                       # 跑脚本顶部勾选的 OPS
+./scripts/run_eval.sh sigmoid gelu mha      # 命令行覆盖 OPS
+
+# OpenAI backend: 单轮, 不走 wiki / 不上板 (api 模式不需要多轮)
+BACKEND=openai ./scripts/run_eval.sh
+BACKEND=openai ./scripts/run_eval.sh sigmoid
+
+# 自定义 endpoint
+BACKEND=openai OPENAI_BASE_URL=http://192.168.1.5:8000/v1 ./scripts/run_eval.sh sigmoid
+```
+
+脚本顶部可配置项 (直接改文件):
+
+| 变量 | 适用 backend | 说明 |
+|---|---|---|
+| `BACKEND` | 共用 | `cc` (默认) / `openai`, 也可 env 覆盖 |
+| `MODEL_NAME` | 共用 | 输出子目录 (`output/<MODEL_NAME>/...`) |
+| `DEVICE_ID` | cc | 上板占的 NPU 卡号 (0-15) |
+| `DEVICE_ITERATIONS` | cc | try_kernel 上限次数 |
+| `OPENAI_MODEL` | openai | vllm --served-model-name |
+| `OPENAI_BASE_URL` / `OPENAI_API_KEY` | openai | OpenAI 兼容 endpoint, 默认从 env 读 |
+
+单算子出错不影响其它. 已生成的 `<op>.txt` 默认 skip, 重跑加 `--force` 自己拼到 `cpk-gen-*` 调用 (脚本里没透出, 自己改).
+
 ## 改 prompt 改哪里
 
 ```
