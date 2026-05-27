@@ -45,8 +45,14 @@ def _sanity_check(text: str) -> list[str]:
 
 def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          include_optional: bool, extra_prompts: list[str],
-                         with_device: bool, max_device_iters: int) -> str:
-    """base prompt + 可选 wiki preamble/suffix + 可选 device loop directive."""
+                         with_device: bool, max_device_iters: int,
+                         with_progress: bool = False,
+                         progress_path: str | None = None) -> str:
+    """base prompt + 可选 wiki preamble/suffix + 可选 device loop / progress directive.
+
+    progress directive 必须在 wiki suffix 之后追加, 因为 suffix 的
+    "不要保存或写入任何文件" 约束需要被 progress 段的 "例外条款" 覆盖.
+    """
     base = build_prompt(
         op,
         directive="mcp_submit_tool",
@@ -70,6 +76,16 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
     if with_wiki:
         _, suffix, _ = wiki_prompt_parts(wiki_mode)
         parts.append(suffix)
+    if with_progress:
+        if not progress_path:
+            raise ValueError("with_progress=True 时必须传 progress_path")
+        progress_md = render_template(
+            load_md("fixed/directives/progress_log"),
+            progress_path=progress_path,
+            op=op,
+        )
+        parts.append("\n\n")
+        parts.append(progress_md)
     return "".join(parts)
 
 
@@ -90,7 +106,8 @@ def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
-                       force: bool = False) -> None:
+                       force: bool = False,
+                       with_progress: bool = False) -> None:
     out_path = out_dir / f"{op}.txt"
     if out_path.exists() and not force:
         print(f"[INFO] {op}: already generated at {out_path}, skip (用 --force 覆盖)")
@@ -100,14 +117,20 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
     enable_skills = False
     if with_wiki:
         _, _, allowed = wiki_prompt_parts(wiki_mode)
-        extra_allowed = allowed
+        extra_allowed = list(allowed)
         enable_skills = (wiki_mode == "skill")
+    if with_progress:
+        # progress_log directive 要求模型 Write 首次 + Edit 追加 entry
+        for t in ("Write", "Edit"):
+            if t not in extra_allowed:
+                extra_allowed.append(t)
 
     dev_tag = ""
     if device_callback is not None:
         dev_tag = f", device_loop(max={max_device_iters})"
+    prog_tag = ", progress" if with_progress else ""
     print(f"[INFO] {op}: invoking SDK (prompt_len={len(prompt)}, "
-          f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''}{dev_tag})")
+          f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''}{dev_tag}{prog_tag})")
     start = time.time()
     result = await run_generation(
         prompt=prompt,
@@ -148,13 +171,20 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
     for w in _sanity_check(rendered):
         print(f"[WARN] {op}: {w}")
 
+    if with_progress:
+        progress_path = out_dir / f"{op}.progress.md"
+        if not progress_path.exists():
+            print(f"[WARN] {op}: progress 已开但模型未写 {progress_path.name}")
+
 
 async def _run_all(args: argparse.Namespace) -> None:
+    progress_on = args.with_wiki and not args.no_progress
     for run in range(args.runs):
         out_dir = REPO_ROOT / "output" / args.model_name / "claude" / f"run{run}"
         out_dir.mkdir(parents=True, exist_ok=True)
         for op in args.ops:
             try:
+                progress_path = str((out_dir / f"{op}.progress.md").resolve()) if progress_on else None
                 prompt = assemble_full_prompt(
                     op,
                     with_wiki=args.with_wiki,
@@ -163,6 +193,8 @@ async def _run_all(args: argparse.Namespace) -> None:
                     extra_prompts=args.extra_prompt or [],
                     with_device=args.with_device,
                     max_device_iters=args.device_iterations,
+                    with_progress=progress_on,
+                    progress_path=progress_path,
                 )
                 device_cb = None
                 if args.with_device:
@@ -175,7 +207,8 @@ async def _run_all(args: argparse.Namespace) -> None:
                                    with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
                                    device_callback=device_cb,
                                    max_device_iters=args.device_iterations,
-                                   force=args.force)
+                                   force=args.force,
+                                   with_progress=progress_on)
             except Exception as e:
                 print(f"[ERROR] {op}: {type(e).__name__}: {e}")
 
@@ -195,6 +228,9 @@ def main() -> None:
     parser.add_argument("--with-wiki", action="store_true",
                         help="启用 AscendC Kernel Wiki 检索 (默认 --wiki-mode skill)")
     parser.add_argument("--wiki-mode", choices=("skill", "local"), default="skill")
+    parser.add_argument("--no-progress", action="store_true",
+                        help="关闭 wiki 反馈复盘日志 (默认: --with-wiki 时开, 落到 "
+                             "<out_dir>/<op>.progress.md; 需 Write/Edit 工具权限)")
     parser.add_argument("--force", action="store_true",
                         help="覆盖已存在的 <op>.txt (默认 skip)")
     parser.add_argument("--no-optional", action="store_true",
@@ -241,6 +277,9 @@ def main() -> None:
     print(f"Runs      : {args.runs}")
     print(f"Timeout   : {args.timeout}s")
     print(f"With Wiki : {args.with_wiki}" + (f" ({args.wiki_mode})" if args.with_wiki else ""))
+    progress_on = args.with_wiki and not args.no_progress
+    print(f"Progress  : {'ON' if progress_on else 'OFF'}"
+          + (" (默认随 --with-wiki 开)" if progress_on else ""))
     print(f"With Device: {args.with_device}" +
           (f" (max_iters={args.device_iterations}, eval={args.device_eval_url}, "
            f"alias={args.alias}, device_id={args.device_id})" if args.with_device else ""))
