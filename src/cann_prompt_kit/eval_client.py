@@ -86,7 +86,7 @@ def _summarize_op_result(op_result: dict) -> str:
         # 优先用 cann-eval-web 聚合好的 first_error / summary
         first_err = op_result.get("first_error") or op_result.get("summary")
         if first_err:
-            parts.append(f"first_error: {str(first_err)[:400]}")
+            parts.append(f"first_error: {first_err}")
 
         # 兜底扫 raw.cases 找第一个失败 case 的 error_msg (cann_bench backend)
         raw = op_result.get("raw") or {}
@@ -97,12 +97,12 @@ def _summarize_op_result(op_result: dict) -> str:
                     if isinstance(c, dict) and c.get("status") == "failed":
                         emsg = c.get("error_msg") or c.get("error")
                         if emsg:
-                            parts.append(f"case[{c.get('case_id', '?')}] error: {str(emsg)[:400]}")
+                            parts.append(f"case[{c.get('case_id', '?')}] error: {emsg}")
                             break
             # MKB backend 兜底
             errs = raw.get("errors")
             if errs:
-                parts.append(f"errors: {str(errs)[:400]}")
+                parts.append(f"errors: {errs}")
     except Exception as e:  # noqa: BLE001 - summary 异常不该 break try_kernel
         parts.append(f"(summary error: {type(e).__name__}: {e})")
     return " | ".join(parts) or "(empty)"
