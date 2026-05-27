@@ -1,6 +1,14 @@
 """Assemble the full prompt from fixed + optional + extra blocks.
 
-main_assembly.md 是壳, 用 {{BLOCK_NAME}} 占位拼 7 个固定块 + 1 个可选块 + 1 个 directive.
+main_assembly.md 是壳, 用 {{BLOCK_NAME}} 占位拼各固定块 + 可选的 WORKFLOW 章节 + 附加任务.
+
+文档骨架 (见 prompts/fixed/main_assembly.md):
+    # 任务  (## TASK / ## ALGORITHM SPEC / ## OUTPUT CONTRACT[含提交方式])
+    # WORKFLOW 工作流  (仅 with_wiki 或 with_device 时出现; 含知识库/Device 注意事项)
+    # 红线  (ANTI_HACK + COUNTER_EXAMPLES)
+    # 示例代码  (ONE_SHOT, add 骨架)
+    # 附加任务  (progress_log 复盘 + prompts/optional/*.md 用户自定义块)
+提交指令 (mcp_submit_tool / plain_stdout) 已并入 OUTPUT CONTRACT 尾部 ({{SUBMIT_DIRECTIVE}}).
 """
 from __future__ import annotations
 
@@ -15,32 +23,98 @@ from cann_prompt_kit.prompt.op_spec import (
     load_one_shot_example,
     load_op_spec,
 )
+from cann_prompt_kit.wiki import wiki_prompt_parts
 
 
-def _render_4string_contract(spec: dict) -> str:
+def _render_4string_contract(spec: dict, directive: str) -> str:
+    # 提交方式 (mcp_submit_tool / plain_stdout) 渲染到契约尾部的 {{SUBMIT_DIRECTIVE}}
     return render_template(
         load_md("fixed/contracts/4string_direct_launch"),
         func_name=spec["func_name"],
         FUNC_UPPER=spec["func_name"].upper(),
         schema_str=spec["schema_str"],
         dtype_suffix=", ".join(dtype_suffix(d) for d in spec["supported_dtypes"]) or "float, half",
+        SUBMIT_DIRECTIVE=load_md(f"fixed/directives/{directive}").rstrip("\n"),
     )
 
 
 def _render_one_shot() -> str:
-    return render_template(load_md("fixed/sections/one_shot"), **load_one_shot_example())
+    return render_template(
+        load_md("fixed/sections/one_shot"),
+        example_name="add",
+        **load_one_shot_example(),
+    )
 
 
 def _render_algorithm_spec(spec: dict) -> str:
+    # 只嵌入 desc.md (proto/golden/cases 不再展示); 模板用代码块包裹避免扰乱层级.
     return render_template(
         load_md("fixed/sections/algorithm_spec"),
-        level=spec["level"],
-        op_name=spec["op_name"],
-        proto_yaml=spec["proto_yaml"],
-        golden_py=spec["golden_py"],
-        cases_excerpt=spec["cases_excerpt"],
         desc_md=spec["desc_md"],
     )
+
+
+def _render_progress(op_name: str, progress_path: str) -> str:
+    """渲染 wiki 反馈复盘 directive (progress_log). 去掉其自带的首尾 `---` 分隔线,
+    因为本结构下它放进 `# 附加任务` 章节, 不需要旧 flat 布局的分隔线."""
+    pl = render_template(
+        load_md("fixed/directives/progress_log"),
+        progress_path=progress_path,
+        op=op_name,
+    ).strip()
+    if pl.startswith("---"):
+        pl = pl[3:].lstrip("\n")
+    if pl.endswith("---"):
+        pl = pl[:-3].rstrip("\n")
+    return pl
+
+
+def build_workflow_chapter(
+    *,
+    with_wiki: bool,
+    wiki_mode: str = "skill",
+    with_device: bool,
+    max_device_iters: int = 0,
+) -> str:
+    """组装 `# WORKFLOW 工作流` 章节. 仅当 with_wiki 或 with_device 时非空.
+
+    结构:
+        # WORKFLOW 工作流
+        你要严格遵循的算子开发工作流为：<按 with_device/with_wiki 组合而定的一句话>
+        ## 知识库使用的注意事项        (with_wiki 时, 合并 wiki preamble + suffix)
+        ## Device测试代码的注意事项      (with_device 时, device_loop 段)
+    """
+    if not (with_wiki or with_device):
+        return ""
+
+    if with_device and with_wiki:
+        flow = ("查询知识库 → 设计开发 → try_kernel 提交评测 → "
+                "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
+    elif with_device:
+        flow = ("设计开发 → try_kernel 提交评测 → "
+                "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
+    elif with_wiki:  # with_wiki only
+        flow = "查询知识库 → 设计开发 → 最终提交代码"
+
+    parts = ["# WORKFLOW 工作流", "",
+             f"**你要严格遵循的算子开发工作流为**：{flow}"]
+
+    if with_wiki:
+        preamble, suffix, _ = wiki_prompt_parts(wiki_mode)
+        suffix_body = suffix.strip()
+        if suffix_body.startswith("---"):              # 去掉 suffix 自带的分隔线
+            suffix_body = suffix_body[3:].lstrip("\n")
+        kb = preamble.strip() + "\n\n" + suffix_body
+        parts += ["", "## 知识库使用的注意事项", "", kb]
+
+    if with_device:
+        device_md = render_template(
+            load_md("fixed/directives/device_loop"),
+            max_iters=str(max_device_iters),
+        ).strip()
+        parts += ["", "## Device测试代码的注意事项", "", device_md]
+
+    return "\n".join(parts)
 
 
 def build_prompt(
@@ -49,12 +123,25 @@ def build_prompt(
     directive: str = "plain_stdout",
     include_optional: bool = True,
     extra_prompts: list[str] | None = None,
+    with_wiki: bool = False,
+    wiki_mode: str = "skill",
+    with_device: bool = False,
+    max_device_iters: int = 0,
+    with_progress: bool = False,
+    progress_path: str | None = None,
 ) -> str:
     """Build the full prompt for one op.
 
-    directive: 'plain_stdout' (qwen / openai-compat) or 'mcp_submit_tool' (claude SDK).
-    include_optional: 默认扫 prompts/optional/*.md 注入; False 跳过.
-    extra_prompts: cli --extra-prompt 显式追加的 md 路径列表.
+    directive:        'plain_stdout' (qwen / openai-compat) 或 'mcp_submit_tool' (claude SDK).
+                      该指令渲染到 OUTPUT CONTRACT 尾部.
+    include_optional: 默认扫 prompts/optional/*.md 注入 (# 附加任务); False 跳过.
+    extra_prompts:    cli --extra-prompt 显式追加的 md 路径列表.
+    with_wiki/with_device/wiki_mode/max_device_iters:
+                      控制 `# WORKFLOW 工作流` 章节是否出现及其内容 (知识库 / Device 注意事项).
+                      两者都为 False 时无 WORKFLOW 章节 (如 openai-compat 路径).
+    with_progress/progress_path:
+                      控制 `# 附加任务` 是否注入 wiki 反馈复盘 (progress_log) directive.
+                      with_progress=True 时 progress_path 必填 (复盘日志落盘绝对路径).
     """
     spec = load_op_spec(op_name)
 
@@ -66,17 +153,33 @@ def build_prompt(
         if extra_block:
             optional_block = (optional_block + "\n\n" + extra_block).strip() if optional_block else extra_block
 
+    workflow_block = build_workflow_chapter(
+        with_wiki=with_wiki,
+        wiki_mode=wiki_mode,
+        with_device=with_device,
+        max_device_iters=max_device_iters,
+    )
+
+    # # 附加任务 = wiki 复盘 (progress_log) + 用户自定义 optional 块; 任一非空才出现.
+    addon_parts: list[str] = []
+    if with_progress:
+        if not progress_path:
+            raise ValueError("with_progress=True 时必须传 progress_path")
+        addon_parts.append(_render_progress(op_name, progress_path))
+    if optional_block:
+        addon_parts.append(optional_block.rstrip("\n"))
+    optional_final = ("# 附加任务\n\n" + "\n\n".join(addon_parts)) if addon_parts else ""
+
     blocks = {
-        "OUTPUT_CONTRACT": _render_4string_contract(spec).rstrip("\n"),
-        "ANTI_HACK_RULES": load_md("fixed/rules/anti_hack").rstrip("\n"),
         "ALGORITHM_SPEC": _render_algorithm_spec(spec).rstrip("\n"),
-        "ONE_SHOT": _render_one_shot().rstrip("\n"),
+        "OUTPUT_CONTRACT": _render_4string_contract(spec, directive).rstrip("\n"),
+        # WORKFLOW 非空时自带尾部空行, 让 main_assembly.md 里 `{{WORKFLOW}}# 红线` 贴合;
+        # 为空时整章消失 (紧跟 # 红线).
+        "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
+        "ANTI_HACK_RULES": load_md("fixed/rules/anti_hack").rstrip("\n"),
         "COUNTER_EXAMPLES": load_md("fixed/rules/counter_examples").rstrip("\n"),
-        "ASCENDC_PITFALLS": load_md("fixed/rules/ascendc_pitfalls").rstrip("\n"),
-        # 自带尾部分隔, 让 main_assembly.md 里 `{{OPTIONAL_BLOCKS}}---` 占位
-        # 在空时贴近上面分隔线 (无内容则只一条 ---), 非空时形成完整段落
-        "OPTIONAL_BLOCKS": (optional_block + "\n\n") if optional_block else "",
-        "OUTPUT_DIRECTIVE": load_md(f"fixed/directives/{directive}").rstrip("\n"),
+        "ONE_SHOT": _render_one_shot().rstrip("\n"),
+        "OPTIONAL_BLOCKS": optional_final,
     }
     return render_template(
         load_md("fixed/main_assembly"),

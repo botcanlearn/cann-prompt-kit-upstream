@@ -1,7 +1,11 @@
 # prompts/optional/
 
-用户自定义的 prompt 块, 默认全部按文件名排序注入到 prompt 末尾 (ASCENDC_PITFALLS 之后,
-OUTPUT_DIRECTIVE 之前).
+用户自定义的 prompt 块, 默认全部按文件名排序注入到 prompt 末尾的 `# 附加任务` 章节
+(在 `# 示例代码` 之后). 非空时 assembler 会自动加上 `# 附加任务` 大标题。
+
+注意: wiki 反馈复盘 (retrospective) 现由 `prompts/fixed/directives/progress_log.md` 这个
+directive 提供 (claude 路径 `--with-wiki` 时默认注入到同一 `# 附加任务` 章节), **不再**放在
+本目录。本目录只放与复盘无关的用户自定义块 (如性能 hint)。
 
 ## 用法
 

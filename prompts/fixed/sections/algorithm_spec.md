@@ -1,13 +1,5 @@
-ALGORITHM SPEC (本任务的算子规格, 取自 cann-bench/tasks/{{level}}/{{op_name}}/):
+下面是本算子的详细描述文档，含公式/边界/数值与精度要求等内容，需严格遵守:
 
-# proto.yaml (schema + 支持的 dtype + 形状约束):
-{{proto_yaml}}
-
-# golden.py (语义参考, 只读, 你的实现必须在数值上等价于此):
-{{golden_py}}
-
-# cases.yaml (节选前 3 个 case, 用于理解典型 shape / dtype / value_range, 不要把这些 shape 硬编码到 kernel):
-{{cases_excerpt}}
-
-# desc.md (公式 / 边界 / 数值要求):
+````markdown
 {{desc_md}}
+````

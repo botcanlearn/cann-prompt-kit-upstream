@@ -18,7 +18,6 @@ from cann_prompt_kit.adapters.claude_sdk import (
 )
 from cann_prompt_kit.eval_client import EvalVerdict, submit_and_wait
 from cann_prompt_kit.prompt import build_prompt
-from cann_prompt_kit.prompt.loader import load_md, render_template
 from cann_prompt_kit.wiki import wiki_prompt_parts
 
 # root 跑 FastMCP / Claude Code skill 沙箱需要这个 env, 否则启动期报错.
@@ -48,45 +47,28 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          with_device: bool, max_device_iters: int,
                          with_progress: bool = False,
                          progress_path: str | None = None) -> str:
-    """base prompt + 可选 wiki preamble/suffix + 可选 device loop / progress directive.
+    """claude 路径的完整 prompt.
 
-    progress directive 必须在 wiki suffix 之后追加, 因为 suffix 的
-    "不要保存或写入任何文件" 约束需要被 progress 段的 "例外条款" 覆盖.
+    结构 (知识库使用 / Device 测试注意事项 / wiki 复盘附加任务) 现由 build_prompt 按
+    with_wiki / with_device / with_progress 注入 main_assembly:
+      - 知识库 + Device 注意事项 → `# WORKFLOW 工作流` 章节
+      - wiki 复盘 (progress_log) → `# 附加任务` 章节 (在 WORKFLOW 的 "不要写文件" 约束之后,
+        其 "例外条款" 自然覆盖)
+      - 提交方式 (mcp_submit_tool) → 并入 OUTPUT CONTRACT 尾部
+    不再在 base prompt 外层包 preamble/suffix/device/progress 段。
     """
-    base = build_prompt(
+    return build_prompt(
         op,
         directive="mcp_submit_tool",
         include_optional=include_optional,
         extra_prompts=extra_prompts,
+        with_wiki=with_wiki,
+        wiki_mode=wiki_mode,
+        with_device=with_device,
+        max_device_iters=max_device_iters,
+        with_progress=with_progress,
+        progress_path=progress_path,
     )
-    parts: list[str] = []
-    if with_wiki:
-        preamble, _, _ = wiki_prompt_parts(wiki_mode)
-        parts.append(preamble)
-        parts.append("\n\n---\n\n")
-    parts.append(base)
-    if with_device:
-        # 在 base prompt 末尾追加 device loop directive (告诉模型 try_kernel 工具用法 + N 次上限)
-        device_md = render_template(
-            load_md("fixed/directives/device_loop"),
-            max_iters=str(max_device_iters),
-        )
-        parts.append("\n\n---\n\n")
-        parts.append(device_md)
-    if with_wiki:
-        _, suffix, _ = wiki_prompt_parts(wiki_mode)
-        parts.append(suffix)
-    if with_progress:
-        if not progress_path:
-            raise ValueError("with_progress=True 时必须传 progress_path")
-        progress_md = render_template(
-            load_md("fixed/directives/progress_log"),
-            progress_path=progress_path,
-            op=op,
-        )
-        parts.append("\n\n")
-        parts.append(progress_md)
-    return "".join(parts)
 
 
 def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,

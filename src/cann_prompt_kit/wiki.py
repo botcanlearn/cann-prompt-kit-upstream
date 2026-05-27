@@ -35,7 +35,7 @@ WIKI_LOCAL_TOOLS: List[str] = ["Read", "Glob", "Grep"]
 
 
 def _preamble_skill() -> str:
-    return """重要提示:
+    return """**重要提示**:
 - AscendC 编程任务中, 垂域知识缺失或困惑会导致失败 (例如某个 AscendC API 不能 100% 写出其签名, 编程范式和设计决策不确定, 工具链使用问题, 算子编译或执行报错不确定原因等), 必须经 `Skill(cann-ask)` 入口查询.
 - 至少调用一次 `Skill(cann-ask)`. 即使你认为自己会写, 也必须先经 skill 查一次高价值知识再写.
 - **禁止直接调用底层 MCP 工具** `mcp__cann-wiki__wiki_search` / `mcp__cann-wiki__wiki_get_page` / `mcp__cann-wiki__wiki_get_index`. 直调会绕过 skill 的 query 规划, 召回质量显著下降. `mcp__cann-wiki__*` 是 skill 的底层依赖, 不是给模型直调的入口.
@@ -77,20 +77,22 @@ Wiki 查询协议 (建议按此步骤检索):
 def _suffix_skill() -> str:
     return """
 ---
-重要约束 (必须严格遵守):
+**重要约束 (必须严格遵守)**:
 1. 若需 AscendC 领域参考资料, **只能经 `Skill(cann-ask)` 查询**. 禁止直接调 `mcp__cann-wiki__*` 底层工具. 查阅可以多轮, 但最终提交方式由 OUTPUT DIRECTIVE 段决定.
-2. 你不能进行上板/编译测试, 只能依赖自身的 LLM 能力, 上下文, 和 wiki 参考信息进行推理.
-3. 不要在 wiki 查阅之外保存或写入任何文件 (除了 OUTPUT DIRECTIVE 要求的提交动作).
+2. 必须重视和遵从`Skill(cann-ask)`返回内容中的"phase_rule"或"强制约束"内容.
+3. 不要在 wiki 查阅之外保存或写入任何文件 (除了开发任务要求的提交动作、附加任务要求的写文件动作).
+4. 你不能进行本地的代码工程上板调测.
 """
 
 
 def _suffix_local(wiki_dir: Path) -> str:
     return f"""
 ---
-重要约束 (必须严格遵守):
+**重要约束 (必须严格遵守)**:
 1. 可以使用 Read/Glob/Grep 查阅本地 wiki ({wiki_dir}) 中的参考资料, 不能调用其他工具. 查阅可以多轮, 但最终提交方式由 OUTPUT DIRECTIVE 段决定.
-2. 你不能进行上板/编译测试, 只能依赖自身的 LLM 能力, 上下文, 和 wiki 参考信息进行推理.
+2. 必须重视和遵从本地wiki查阅所得内容中的"phase_rule"或"强制约束"内容.
 3. 不要在 wiki 查阅之外保存或写入任何文件 (除了 OUTPUT DIRECTIVE 要求的提交动作).
+4. 你不能进行本地的代码工程上板调测.
 """
 
 

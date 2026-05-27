@@ -1,5 +1,3 @@
-OUTPUT CONTRACT (严格遵守; 任何偏离即视为生成失败):
-
 输出必须是一个 Python 风格的 .txt 文件内容, 顺序定义 4 个三引号字符串:
 
     kernel_src   = '''...'''
@@ -48,3 +46,5 @@ OUTPUT CONTRACT (严格遵守; 任何偏离即视为生成失败):
       * set({{FUNC_UPPER}}_KERNEL_SRCS ...) 指向 op_kernel/{{func_name}}_kernel.cpp
       * set({{FUNC_UPPER}}_PLUGIN_SRCS ...) 指向 op_plugin/{{func_name}}_plugin.cpp
       * register_direct_launch_op(...) 带 "--npu-arch=dav-2201"
+
+{{SUBMIT_DIRECTIVE}}

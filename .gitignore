@@ -20,3 +20,12 @@ output/
 
 # 用户本地自定义 optional prompt 草稿 (gitignore 让仓库干净, 用户想 commit 自己取消)
 prompts/optional/_*.md
+
+# prompt测试产物
+prompt_test.md
+
+# 其他
+.claude-log
+sessions-*/
+find-session.sh
+*_feedback.md
