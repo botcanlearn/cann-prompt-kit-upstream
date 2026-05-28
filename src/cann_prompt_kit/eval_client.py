@@ -26,7 +26,8 @@ class EvalVerdict:
     verdict: str = "unknown"        # passed / accuracy_fail / compile_fail / runtime_fail / timeout_fail / anti_hack_fail / eval_aborted
     case_pass: int = 0
     case_total: int = 0
-    summary: str = ""                # 摘要 (失败时含关键错文)
+    score: float | None = None       # cann-bench 评测得分 (0-100), 无则 None
+    summary: str = ""                # 摘要 (失败时含完整 error_context)
     raw: dict = field(default_factory=dict)
     error: str | None = None         # client side error (网络 / 解析)
 
@@ -74,21 +75,22 @@ def _summarize_op_result(op_result: dict) -> str:
     扫 raw.cases 找第一个 status=='failed' 的 error_msg (cann_bench backend 形态).
     用 try/except 包整段, 任何异常都不该 break try_kernel 工具.
     """
+    # verdict / cases / score 已由 _format_verdict_text 单独展示, 这里只给错误细节,
+    # 避免在 agent 文案里重复。
     parts: list[str] = []
     try:
-        verdict = op_result.get("verdict", "unknown")
-        cp = op_result.get("case_pass", 0)
-        ct = op_result.get("case_total", 0)
-        parts.append(f"verdict={verdict}, cases {cp}/{ct} passed")
-        if verdict == "passed":
-            return " | ".join(parts)
+        if op_result.get("verdict", "unknown") == "passed":
+            return ""
 
-        # 优先用 cann-eval-web 聚合好的 first_error / summary
+        # 优先用 eval-web 抓好的完整 error_context (所有 error 行 ±10 行); 没有再退回
+        # first_error / summary, 最后兜底扫 raw.cases。
+        err_ctx = op_result.get("error_context")
+        if err_ctx:
+            return "error_context:\n" + err_ctx
+
         first_err = op_result.get("first_error") or op_result.get("summary")
         if first_err:
             parts.append(f"first_error: {first_err}")
-
-        # 兜底扫 raw.cases 找第一个失败 case 的 error_msg (cann_bench backend)
         raw = op_result.get("raw") or {}
         if isinstance(raw, dict):
             cases = raw.get("cases") or []
@@ -105,7 +107,7 @@ def _summarize_op_result(op_result: dict) -> str:
                 parts.append(f"errors: {errs}")
     except Exception as e:  # noqa: BLE001 - summary 异常不该 break try_kernel
         parts.append(f"(summary error: {type(e).__name__}: {e})")
-    return " | ".join(parts) or "(empty)"
+    return " | ".join(parts) or "(no error detail)"
 
 
 def submit_and_wait_sync(
@@ -155,12 +157,17 @@ def submit_and_wait_sync(
     result = envelope.get("result", envelope) if isinstance(envelope, dict) else {}
     ops = result.get("ops", []) or []
     op_result = ops[0] if ops else {}
+    _raw = op_result.get("raw") or {}
+    _score = op_result.get("score")
+    if _score is None and isinstance(_raw, dict):
+        _score = _raw.get("score")
     return EvalVerdict(
         job_id=job_id,
         op=op,
         verdict=op_result.get("verdict", "unknown"),
         case_pass=op_result.get("case_pass", 0),
         case_total=op_result.get("case_total", 0),
+        score=_score,
         summary=_summarize_op_result(op_result),
         raw=op_result,
     )

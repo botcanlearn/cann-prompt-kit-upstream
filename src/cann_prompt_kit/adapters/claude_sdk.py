@@ -175,9 +175,12 @@ def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) 
     if getattr(verdict, "error", None):
         return (f"try_kernel attempt {attempt}/{max_iters}: client error: {verdict.error}. "
                 f"剩余 {remaining} 次, 修后再 try, 或直接 submit.")
+    score_str = (f", score={verdict.score}/100"
+                 if getattr(verdict, "score", None) is not None else "")
     return (
         f"try_kernel attempt {attempt}/{max_iters}: "
-        f"verdict={verdict.verdict}, cases {verdict.case_pass}/{verdict.case_total} passed. "
+        f"verdict={verdict.verdict}, cases {verdict.case_pass}/{verdict.case_total} passed"
+        f"{score_str}. "
         f"job_id={verdict.job_id}. summary: {verdict.summary or '(empty)'}. "
         f"剩余 {remaining} 次."
     )
