@@ -244,12 +244,16 @@ def main() -> None:
                         help="cann-eval-web 提交时占用的 NPU 卡号 (0-15), 默认 0")
     parser.add_argument("--device-poll-interval", type=float, default=5.0,
                         help="轮询 cann-eval-web job status 间隔秒, 默认 5")
-    parser.add_argument("--device-eval-timeout", type=float, default=600.0,
-                        help="单次 try_kernel 等待 eval 完成超时秒, 默认 600 (10 分钟)")
-    parser.add_argument("--stall-timeout", type=float, default=900.0,
-                        help="SDK 看门狗: 单条 stream 消息间最大间隔秒, 默认 900 (15 分钟). "
+    parser.add_argument("--device-eval-timeout", type=float, default=3900.0,
+                        help="单次 try_kernel 等待 eval 完成超时秒, 默认 3900 (65 分钟). "
+                             "需 >= 服务端 CANN_EVAL_TIMEOUT_SEC (建议 server=3600, 这里留 5min "
+                             "收集余量)。关性能(CANN_EVAL_NO_PERF=true)可调小到 600")
+    parser.add_argument("--stall-timeout", type=float, default=4200.0,
+                        help="SDK 看门狗: 单条 stream 消息间最大间隔秒, 默认 4200 (70 分钟). "
                              "超时视为 SDK/CLI stdin/stdout 桥死锁, abort 整轮并写 "
-                             "metric.error='stalled: ...'. 0 = 关闭看门狗")
+                             "metric.error='stalled: ...'. 0 = 关闭看门狗. "
+                             "必须 > --device-eval-timeout, 否则 try_kernel 阻塞等 eval "
+                             "期间无 stream 消息会被误判成死锁 (开性能后 eval 更慢, 尤其要留够)")
 
     args = parser.parse_args()
 
