@@ -1,4 +1,4 @@
-**On-device feedback loop (--with-device 已开启)**
+**On-device feedback loop 远端上板调测迭代**
 
 你额外拥有一个工具 `try_kernel`, 可以在最终提交前真实在 NPU 上跑 compile + correctness 并拿到结构化反馈:
 
