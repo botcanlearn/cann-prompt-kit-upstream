@@ -5,8 +5,7 @@
 参数如 --model-name / --alias / --device-eval-url 等会被自动忽略, 不影响 prompt 文本)。
 
 示例 (对应 README 的标准启动命令):
-    python scripts/dump_prompt.py --ops sigmoid --with-wiki --with-device \\
-        --model-name cc-wiki-device --device-iterations 10
+    python scripts/dump_prompt.py --ops sigmoid --with-wiki --with-device --device-iterations 10
     # → 把构造出的 prompt 写到仓根 prompt_test.md
 
 注意: 本脚本只调用 build_prompt 拼 prompt 文本, **不导入 claude SDK、不连评测服务、不跑 agent**。
