@@ -8,9 +8,9 @@ import os
 import re
 from pathlib import Path
 
-from cann_prompt_kit import REPO_ROOT
+from cann_prompt_kit import REPO_ROOT, DEFAULT_EXAMPLE
 from cann_prompt_kit.adapters.openai_compat import generate_single, get_client, OpenAIResult
-from cann_prompt_kit.prompt import build_prompt
+from cann_prompt_kit.prompt import build_prompt, list_examples
 
 _SANITY_PATTERNS = [
     (r"__global__\s+__aicore__", "no `__global__ __aicore__` in kernel_src — kernel may be missing"),
@@ -122,9 +122,16 @@ def main() -> None:
                         help="跳过 prompts/optional/*.md 注入")
     parser.add_argument("--extra-prompt", nargs="*", default=None,
                         help="临时追加 md 文件路径 (可多个)")
+    parser.add_argument("--example", default=DEFAULT_EXAMPLE,
+                        help=f"# 示例代码 用哪个 one-shot 示例 (prompts/examples/<name>/), "
+                             f"默认 {DEFAULT_EXAMPLE}; 不存在则报错")
 
     args = parser.parse_args()
     model_name = args.model_name or args.model
+
+    avail_examples = list_examples()
+    if args.example not in avail_examples:
+        parser.error(f"--example '{args.example}' 不存在; 可用 example: {avail_examples or '(空)'}")
 
     client = get_client(base_url=args.base_url, api_key=args.api_key)
     print(f"Endpoint  : {client.base_url}")
@@ -146,6 +153,7 @@ def main() -> None:
                     directive="plain_stdout",
                     include_optional=not args.no_optional,
                     extra_prompts=args.extra_prompt or [],
+                    example=args.example,
                 )
                 generate_one(prompt, out_dir, op, args.model, client,
                              temperature=args.temperature, top_p=args.top_p,

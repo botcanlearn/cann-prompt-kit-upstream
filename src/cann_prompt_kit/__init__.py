@@ -16,4 +16,5 @@ def _find_repo_root() -> Path:
 REPO_ROOT = _find_repo_root()
 PROMPTS_DIR = REPO_ROOT / "prompts"
 OPS_ROOT = PROMPTS_DIR / "ops"
-ONE_SHOT_DIR = PROMPTS_DIR / "examples" / "add"
+EXAMPLES_DIR = PROMPTS_DIR / "examples"   # one-shot 示例根目录, 每个子目录是一个可选 example
+DEFAULT_EXAMPLE = "sqrt"                  # 默认 one-shot 示例 (可被 --example 覆盖)

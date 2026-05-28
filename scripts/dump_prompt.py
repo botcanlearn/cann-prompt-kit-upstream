@@ -22,11 +22,14 @@ from pathlib import Path
 # 允许不装包直接跑
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cann_prompt_kit.prompt import build_prompt  # noqa: E402
+from cann_prompt_kit import DEFAULT_EXAMPLE  # noqa: E402
+from cann_prompt_kit.prompt import build_prompt, list_examples  # noqa: E402
 
 
 def _simulated_cmd(args: argparse.Namespace) -> str:
     parts = ["cpk-gen-claude", "--ops", *args.ops]
+    if args.example != DEFAULT_EXAMPLE:
+        parts += ["--example", args.example]
     if args.with_wiki:
         parts += ["--with-wiki", "--wiki-mode", args.wiki_mode]
     if args.no_progress:
@@ -47,6 +50,8 @@ def main() -> None:
     )
     parser.add_argument("--ops", nargs="+", required=True,
                         help="算子名 (在 prompts/ops/level*/<op>/ 下), 可多个")
+    parser.add_argument("--example", default=DEFAULT_EXAMPLE,
+                        help=f"# 示例代码 用哪个 one-shot 示例 (prompts/examples/<name>/), 默认 {DEFAULT_EXAMPLE}")
     parser.add_argument("--with-wiki", action="store_true",
                         help="启用知识库 → 注入 WORKFLOW 的『知识库使用的注意事项』, 并默认开 progress")
     parser.add_argument("--wiki-mode", choices=("skill", "local"), default="skill")
@@ -67,6 +72,10 @@ def main() -> None:
     if ignored:
         print(f"[INFO] 忽略与 prompt 构造无关的参数: {ignored}")
 
+    avail_examples = list_examples()
+    if args.example not in avail_examples:
+        parser.error(f"--example '{args.example}' 不存在; 可用 example: {avail_examples or '(空)'}")
+
     # 与 cpk-gen-claude 一致: progress 默认随 --with-wiki 开, --no-progress 可关
     progress_on = args.with_wiki and not args.no_progress
 
@@ -85,6 +94,7 @@ def main() -> None:
             max_device_iters=args.device_iterations,
             with_progress=progress_on,
             progress_path=progress_path,
+            example=args.example,
         )
         sections.append(
             f"<!-- ===== op: {op} | prompt_len={len(prompt)} chars | progress={progress_on} ===== -->\n"

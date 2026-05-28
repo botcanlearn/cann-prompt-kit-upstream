@@ -23,7 +23,7 @@ set -euo pipefail
 
 # ---- 公共配置 ----------------------------------------------------------
 BACKEND="${BACKEND:-cc}"             # cc | openai (env 可覆盖)
-MODEL_NAME="oldWiki_oldPrompt"       # 输出子目录名, 区分实验 (output/<MODEL_NAME>/...)
+MODEL_NAME="newWikiandPrompt"       # 输出子目录名, 区分实验 (output/<MODEL_NAME>/...)
 
 # ---- cc backend 配置 (BACKEND=cc 时生效) -------------------------------
 DEVICE_ID=0                          # 上板占用的 NPU 卡号 (0-15)
@@ -60,7 +60,7 @@ OPS=(
   # group_norm
   # maximum
   # resize_bilinear
-  rms_norm
+  # rms_norm
   # scatter
   # softmax
   # unsorted_segment_sum
@@ -74,7 +74,7 @@ OPS=(
   # dequant_swiglu_quant
   # dilation_2d
   # engram_gate_fusion
-  grouped_matmul
+  # grouped_matmul
   # mhc_sinkhorn
   # moe_finalize_routing
   # moe_gating_top_k_softmax
@@ -89,7 +89,7 @@ OPS=(
   # weight_quant_batch_matmul
 
   # ---- level4 ----
-  gqa
+  # gqa
   # grouped_matmul_swiglu_quant
   # gru
   # lstm

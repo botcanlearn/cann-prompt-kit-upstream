@@ -12,7 +12,7 @@ from typing import Optional
 
 import yaml
 
-from cann_prompt_kit import OPS_ROOT, ONE_SHOT_DIR
+from cann_prompt_kit import OPS_ROOT, EXAMPLES_DIR, DEFAULT_EXAMPLE
 
 _FUNC_NAME_RE = re.compile(r"^\s*(\w+)\s*\(")
 LEVELS = ("level1", "level2", "level3", "level4")
@@ -83,10 +83,15 @@ def _excerpt_cases(cases_raw: str, max_cases: int) -> str:
 
 
 def load_op_spec(op_name: str, *, ops_root: Path | None = None, max_cases: int = 3) -> dict:
-    """Load proto.yaml + golden.py + cases.yaml (head) + desc.md for one op.
+    """Load proto.yaml (required) + desc.md for one op; golden.py / cases.yaml optional.
 
     Returns dict with: op_name / level / op_dir / proto_yaml / golden_py /
     cases_excerpt / desc_md / schema_str / func_name / supported_dtypes.
+
+    proto.yaml 是唯一必需文件 (解析出 schema_str / func_name / supported_dtypes, 用于
+    TASK 头 / 契约 / m.def)。desc.md 是唯一进 prompt 的算子规格。golden.py / cases.yaml
+    已不再注入 prompt, 仓里通常已删除; 这里按可选读取, 缺失则为 None / 空 (golden_py /
+    cases_excerpt 字段保留只为兼容, 当前 assembler 不再使用)。
     """
     op_dir = locate_op_dir(op_name, ops_root)
     level = op_dir.parent.name
@@ -100,9 +105,9 @@ def load_op_spec(op_name: str, *, ops_root: Path | None = None, max_cases: int =
     dtypes = sorted({d for io in list(inputs) + list(outputs)
                      for d in (io.get("dtype", []) or [])})
 
-    golden_py = _read(op_dir / "golden.py")
+    golden_py = _maybe_read(op_dir / "golden.py")          # 已不进 prompt, 缺失即 None
     desc_md = _maybe_read(op_dir / "desc.md") or "(no desc.md)"
-    cases_raw = _maybe_read(op_dir / "cases.yaml") or ""
+    cases_raw = _maybe_read(op_dir / "cases.yaml") or ""    # 已不进 prompt
     cases_excerpt = _excerpt_cases(cases_raw, max_cases)
 
     func_name = _extract_func_name(schema_str)
@@ -126,12 +131,50 @@ def load_op_spec(op_name: str, *, ops_root: Path | None = None, max_cases: int =
     }
 
 
-def load_one_shot_example(one_shot_dir: Path | None = None) -> dict:
-    """Load the canonical add direct-launch reference, returned as 4 strings."""
-    d = one_shot_dir or ONE_SHOT_DIR
+def list_examples(examples_dir: Path | None = None) -> list[str]:
+    """列出 prompts/examples/ 下所有 one-shot 示例名 (子目录名)."""
+    d = examples_dir or EXAMPLES_DIR
+    if not d.is_dir():
+        return []
+    return sorted(c.name for c in d.iterdir() if c.is_dir())
+
+
+def locate_example_dir(example: str, examples_dir: Path | None = None) -> Path:
+    """定位 one-shot 示例目录 prompts/examples/<example>/; 不存在则报错 (含可用列表)."""
+    root = examples_dir or EXAMPLES_DIR
+    d = root / example
+    if not d.is_dir():
+        avail = list_examples(examples_dir)
+        raise FileNotFoundError(
+            f"one-shot 示例 '{example}' 不存在 (期望目录 {d}). "
+            f"可用 example: {avail or '(空)'}. "
+            f"新增示例: 在 {root}/<name>/ 放 op_kernel/<name>_kernel.cpp, "
+            f"op_kernel/<name>_launch.h, op_plugin/<name>_plugin.cpp, CMakeLists.txt"
+        )
+    return d
+
+
+def load_one_shot_example(example: str = DEFAULT_EXAMPLE, *, examples_dir: Path | None = None) -> dict:
+    """读取某个 one-shot 示例的 4 个交付件源码 (文件名按 `<example>_*` 约定派生).
+
+    example 目录需含: op_kernel/<example>_kernel.cpp, op_kernel/<example>_launch.h,
+    op_plugin/<example>_plugin.cpp, CMakeLists.txt。缺任一文件即报错。
+    """
+    d = locate_example_dir(example, examples_dir)
+
+    def _req(rel: str) -> str:
+        p = d / rel
+        if not p.exists():
+            raise FileNotFoundError(
+                f"one-shot 示例 '{example}' 缺少文件 {rel} (期望 {p})。"
+                f"示例目录需含 op_kernel/{example}_kernel.cpp, op_kernel/{example}_launch.h, "
+                f"op_plugin/{example}_plugin.cpp, CMakeLists.txt"
+            )
+        return _read(p)
+
     return {
-        "kernel_src": _read(d / "op_kernel" / "add_kernel.cpp"),
-        "launch_h_src": _read(d / "op_kernel" / "add_launch.h"),
-        "plugin_src": _read(d / "op_plugin" / "add_plugin.cpp"),
-        "cmake_src": _read(d / "CMakeLists.txt"),
+        "kernel_src":   _req(f"op_kernel/{example}_kernel.cpp"),
+        "launch_h_src": _req(f"op_kernel/{example}_launch.h"),
+        "plugin_src":   _req(f"op_plugin/{example}_plugin.cpp"),
+        "cmake_src":    _req("CMakeLists.txt"),
     }

@@ -10,14 +10,14 @@ import sys
 import time
 from pathlib import Path
 
-from cann_prompt_kit import REPO_ROOT
+from cann_prompt_kit import REPO_ROOT, DEFAULT_EXAMPLE
 from cann_prompt_kit.adapters.claude_sdk import (
     append_metric,
     render_kernel_text,
     run_generation,
 )
 from cann_prompt_kit.eval_client import EvalVerdict, submit_and_wait
-from cann_prompt_kit.prompt import build_prompt
+from cann_prompt_kit.prompt import build_prompt, list_examples
 from cann_prompt_kit.wiki import wiki_prompt_parts
 
 # root 跑 FastMCP / Claude Code skill 沙箱需要这个 env, 否则启动期报错.
@@ -46,7 +46,8 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          include_optional: bool, extra_prompts: list[str],
                          with_device: bool, max_device_iters: int,
                          with_progress: bool = False,
-                         progress_path: str | None = None) -> str:
+                         progress_path: str | None = None,
+                         example: str = DEFAULT_EXAMPLE) -> str:
     """claude 路径的完整 prompt.
 
     结构 (知识库使用 / Device 测试注意事项 / wiki 复盘附加任务) 现由 build_prompt 按
@@ -68,6 +69,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         max_device_iters=max_device_iters,
         with_progress=with_progress,
         progress_path=progress_path,
+        example=example,
     )
 
 
@@ -181,6 +183,7 @@ async def _run_all(args: argparse.Namespace) -> None:
                     max_device_iters=args.device_iterations,
                     with_progress=progress_on,
                     progress_path=progress_path,
+                    example=args.example,
                 )
                 device_cb = None
                 if args.with_device:
@@ -215,6 +218,9 @@ def main() -> None:
     parser.add_argument("--with-wiki", action="store_true",
                         help="启用 AscendC Kernel Wiki 检索 (默认 --wiki-mode skill)")
     parser.add_argument("--wiki-mode", choices=("skill", "local"), default="skill")
+    parser.add_argument("--example", default=DEFAULT_EXAMPLE,
+                        help=f"# 示例代码 用哪个 one-shot 示例 (prompts/examples/<name>/), "
+                             f"默认 {DEFAULT_EXAMPLE}; 不存在则报错")
     parser.add_argument("--no-progress", action="store_true",
                         help="关闭 wiki 反馈复盘日志 (默认: --with-wiki 时开, 落到 "
                              "<out_dir>/<op>.progress.md; 需 Write/Edit 工具权限)")
@@ -246,6 +252,11 @@ def main() -> None:
                              "metric.error='stalled: ...'. 0 = 关闭看门狗")
 
     args = parser.parse_args()
+
+    # --example 提前校验, 不存在直接报错 (含可用列表)
+    avail_examples = list_examples()
+    if args.example not in avail_examples:
+        parser.error(f"--example '{args.example}' 不存在; 可用 example: {avail_examples or '(空)'}")
 
     # --alias fallback 到 --model-name (大多数情况两者就该同名, 避免传两个)
     if args.with_device and not args.alias:

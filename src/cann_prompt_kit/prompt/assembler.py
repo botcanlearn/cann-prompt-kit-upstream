@@ -18,6 +18,7 @@ from cann_prompt_kit.prompt.loader import (
     render_template,
     scan_optional,
 )
+from cann_prompt_kit import DEFAULT_EXAMPLE
 from cann_prompt_kit.prompt.op_spec import (
     dtype_suffix,
     load_one_shot_example,
@@ -38,11 +39,11 @@ def _render_4string_contract(spec: dict, directive: str) -> str:
     )
 
 
-def _render_one_shot() -> str:
+def _render_one_shot(example: str = DEFAULT_EXAMPLE) -> str:
     return render_template(
         load_md("fixed/sections/one_shot"),
-        example_name="add",
-        **load_one_shot_example(),
+        example_name=example,
+        **load_one_shot_example(example),
     )
 
 
@@ -129,6 +130,7 @@ def build_prompt(
     max_device_iters: int = 0,
     with_progress: bool = False,
     progress_path: str | None = None,
+    example: str = DEFAULT_EXAMPLE,
 ) -> str:
     """Build the full prompt for one op.
 
@@ -136,6 +138,8 @@ def build_prompt(
                       该指令渲染到 OUTPUT CONTRACT 尾部.
     include_optional: 默认扫 prompts/optional/*.md 注入 (# 附加任务); False 跳过.
     extra_prompts:    cli --extra-prompt 显式追加的 md 路径列表.
+    example:          # 示例代码 用哪个 one-shot 示例 (prompts/examples/<example>/), 默认 sqrt;
+                      不存在则 load_one_shot_example 报错 (含可用列表).
     with_wiki/with_device/wiki_mode/max_device_iters:
                       控制 `# WORKFLOW 工作流` 章节是否出现及其内容 (知识库 / Device 注意事项).
                       两者都为 False 时无 WORKFLOW 章节 (如 openai-compat 路径).
@@ -178,7 +182,7 @@ def build_prompt(
         "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
         "ANTI_HACK_RULES": load_md("fixed/rules/anti_hack").rstrip("\n"),
         "COUNTER_EXAMPLES": load_md("fixed/rules/counter_examples").rstrip("\n"),
-        "ONE_SHOT": _render_one_shot().rstrip("\n"),
+        "ONE_SHOT": _render_one_shot(example).rstrip("\n"),
         "OPTIONAL_BLOCKS": optional_final,
     }
     return render_template(
