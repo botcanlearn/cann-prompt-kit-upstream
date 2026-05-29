@@ -42,6 +42,69 @@ def _sanity_check(text: str) -> list[str]:
     return warns
 
 
+# ───────────────────── 打屏 (并发友好) ──────────────────────────────────
+# 8 路并发下日志会交错, 所以每行都带 `cN/算子` 标签, 交错也能一眼对上;
+# 每个算子完成时带 [k/N] 进度计数; 每轮结束打一张对齐的汇总表。
+_OP_W = 12          # 算子名列宽, main() 按本批最长算子名动态调大
+_BAR = "─" * 70
+
+# 状态字形 (UTF-8 安全; 落到日志文件也清晰)
+_GLYPH = {"OK": "✓", "WARN": "⚠", "SKIP": "·", "ERR": "✗", "START": "▶"}
+
+
+def _tag(card: int, op: str) -> str:
+    """`c8  add         ` 定宽标签, 交错日志里对齐对得上。"""
+    c = f"c{card}" if card is not None and card >= 0 else "  "
+    return f"{c:<4}{op:<{_OP_W}}"
+
+
+def _kfmt(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n and n >= 1000 else str(n)
+
+
+def _summary_line(rec: dict) -> str:
+    """汇总表一行 (状态 卡 算子 用时 tries pass 花费)。"""
+    g = _GLYPH.get(rec.get("status", "ERR"), "?")
+    card = rec.get("card", -1)
+    c = f"c{card}" if card is not None and card >= 0 else "—"
+    op = rec.get("op", "?")
+    t = f"{rec.get('elapsed', 0):.0f}s"
+    tries = rec.get("tries")
+    tries_s = str(tries) if tries else "—"
+    if rec.get("case_total"):
+        pass_s = f"{rec.get('best', 0)}/{rec['case_total']}"
+    else:
+        pass_s = "—"
+    cost = rec.get("cost")
+    cost_s = f"${cost:.4f}" if cost else "—"
+    note = rec.get("note", "")
+    return (f" {g:<2} {c:<4} {op:<{_OP_W}} {t:>6} {tries_s:>5} "
+            f"{pass_s:>7} {cost_s:>9}  {note}").rstrip()
+
+
+def _print_run_summary(run: int, out_dir: Path, recs: list, wall: float) -> None:
+    """每轮结束打一张对齐汇总表 + 一行聚合统计。"""
+    n_ok = sum(1 for r in recs if r.get("status") == "OK")
+    n_warn = sum(1 for r in recs if r.get("status") in ("SKIP", "WARN"))
+    n_err = sum(1 for r in recs if r.get("status") == "ERR")
+    total_cost = sum(r.get("cost") or 0 for r in recs)
+    print("")
+    print(_BAR)
+    print(f" 汇总 · run{run} · {out_dir}")
+    print(_BAR)
+    # 表头用 ASCII, 与数据行定宽对齐 (CJK 是双宽字符会错位)
+    print(f" {'':<2} {'card':<4} {'op':<{_OP_W}} {'time':>6} {'try':>5} "
+          f"{'pass':>7} {'cost':>9}")
+    # 失败/跳过排在前面, 方便扫问题
+    order = {"ERR": 0, "WARN": 1, "SKIP": 2, "OK": 3}
+    for rec in sorted(recs, key=lambda r: (order.get(r.get("status"), 9), r.get("op", ""))):
+        print(_summary_line(rec))
+    print(_BAR)
+    print(f" {len(recs)} 算子 · ✓{n_ok}  ·{n_warn}  ✗{n_err} · "
+          f"墙钟 {wall:.0f}s · 累计 ${total_cost:.4f}")
+    print(_BAR)
+
+
 def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          include_optional: bool, extra_prompts: list[str],
                          with_device: bool, max_device_iters: int,
@@ -92,11 +155,15 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        device_callback=None, max_device_iters: int = 0,
                        force: bool = False,
                        with_progress: bool = False,
-                       stall_timeout: float = 900.0) -> None:
+                       stall_timeout: float = 900.0,
+                       card: int = -1) -> dict:
+    """生成单算子, 返回一条 result record (供汇总表用)。"""
+    rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
     if out_path.exists() and not force:
-        print(f"[INFO] {op}: already generated at {out_path}, skip (用 --force 覆盖)")
-        return
+        print(f"  {_GLYPH['SKIP']} [{_tag(card, op)}] 已存在, skip (用 --force 覆盖)")
+        rec.update(status="SKIP", note="exists")
+        return rec
 
     extra_allowed: list[str] = []
     enable_skills = False
@@ -110,12 +177,14 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             if t not in extra_allowed:
                 extra_allowed.append(t)
 
-    dev_tag = ""
+    feats = [f"prompt={_kfmt(len(prompt))}"]
+    if with_wiki:
+        feats.append(f"wiki/{wiki_mode}")
     if device_callback is not None:
-        dev_tag = f", device_loop(max={max_device_iters})"
-    prog_tag = ", progress" if with_progress else ""
-    print(f"[INFO] {op}: invoking SDK (prompt_len={len(prompt)}, "
-          f"wiki={with_wiki}{'/' + wiki_mode if with_wiki else ''}{dev_tag}{prog_tag})")
+        feats.append(f"device×{max_device_iters}")
+    if with_progress:
+        feats.append("progress")
+    print(f"  {_GLYPH['START']} [{_tag(card, op)}] 启动 · {' · '.join(feats)}")
     start = time.time()
     # stall_timeout=0 表示关闭看门狗 (退化成只有 wall-clock timeout)
     effective_stall = stall_timeout if stall_timeout > 0 else float("inf")
@@ -134,73 +203,133 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
 
     append_metric(out_dir, result)
 
-    if result.error:
-        print(f"[WARN] {op}: {result.error}")
-    print(f"[INFO] {op}: done in {elapsed:.1f}s, turns={result.num_turns}, "
-          f"cost=${result.cost_usd:.4f}, limit={result.limit_hit}, "
-          f"fields_present={result.fields is not None}, "
-          f"try_count={result.try_count}")
+    rec.update(elapsed=elapsed, turns=result.num_turns,
+               cost=result.cost_usd, tries=result.try_count)
     if result.try_verdicts:
-        verdicts = [tv['verdict'] for tv in result.try_verdicts]
-        best = max((tv['case_pass'] for tv in result.try_verdicts), default=0)
-        print(f"       try summary: {verdicts}, best case_pass={best}/{result.try_verdicts[-1]['case_total']}")
+        rec["best"] = max((tv['case_pass'] for tv in result.try_verdicts), default=0)
+        rec["case_total"] = result.try_verdicts[-1]['case_total']
+    if result.error:
+        print(f"  {_GLYPH['WARN']} [{_tag(card, op)}] {result.error}")
+        rec["error"] = result.error
 
     if result.fields is None:
         if result.raw_text:
-            raw_path = out_dir / f"{op}.raw.txt"
-            raw_path.write_text(result.raw_text, encoding="utf-8")
-            print(f"[SKIP] {op}: 模型没调 submit_kernel_4string; raw -> {raw_path}")
+            (out_dir / f"{op}.raw.txt").write_text(result.raw_text, encoding="utf-8")
+            rec.update(status="WARN", note="未调 submit → 存 raw")
         else:
-            print(f"[SKIP] {op}: 模型没调 submit_kernel_4string 且 stdout 为空")
-        return
+            rec.update(status="WARN", note="未调 submit, stdout 空")
+        return rec
 
     rendered = render_kernel_text(result.fields)
     out_path.write_text(rendered, encoding="utf-8")
-    for w in _sanity_check(rendered):
-        print(f"[WARN] {op}: {w}")
+    warns = _sanity_check(rendered)
+    for w in warns:
+        print(f"  {_GLYPH['WARN']} [{_tag(card, op)}] {w}")
+    if with_progress and not (out_dir / f"{op}.progress.md").exists():
+        warns.append("progress 已开但模型未写")
+        print(f"  {_GLYPH['WARN']} [{_tag(card, op)}] progress 已开但模型未写")
 
-    if with_progress:
-        progress_path = out_dir / f"{op}.progress.md"
-        if not progress_path.exists():
-            print(f"[WARN] {op}: progress 已开但模型未写 {progress_path.name}")
+    rec["status"] = "WARN" if warns else "OK"
+    if warns:
+        rec["note"] = f"{len(warns)} sanity warn"
+    return rec
+
+
+MAX_CARDS = 8
+
+def _resolve_cards(args: argparse.Namespace) -> list:
+    """要用的卡列表: --device-ids 优先, 否则单卡 [--device-id]; 上限 MAX_CARDS。并发数 = 卡数。"""
+    cards = list(args.device_ids) if args.device_ids else [args.device_id]
+    if len(cards) > MAX_CARDS:
+        print(f"[WARN] 指定了 {len(cards)} 张卡, 超过上限 {MAX_CARDS}, 截断到前 {MAX_CARDS} 张: {cards[:MAX_CARDS]}")
+        cards = cards[:MAX_CARDS]
+    return cards
+
+
+async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
+                  progress_on: bool) -> dict:
+    """生成单个算子 (在指定卡 card 上做上板反馈 loop)。返回 result record。"""
+    progress_path = str((out_dir / f"{op}.progress.md").resolve()) if progress_on else None
+    prompt = assemble_full_prompt(
+        op,
+        with_wiki=args.with_wiki,
+        wiki_mode=args.wiki_mode,
+        include_optional=not args.no_optional,
+        extra_prompts=args.extra_prompt or [],
+        with_device=args.with_device,
+        max_device_iters=args.device_iterations,
+        with_progress=progress_on,
+        progress_path=progress_path,
+        example=args.example,
+    )
+    device_cb = None
+    if args.with_device:
+        device_cb = make_device_callback(
+            args.device_eval_url, op, args.alias, card,
+            args.device_poll_interval, args.device_eval_timeout,
+        )
+    return await generate_one(prompt, out_dir, op,
+                              timeout=args.timeout,
+                              with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
+                              device_callback=device_cb,
+                              max_device_iters=args.device_iterations,
+                              force=args.force,
+                              with_progress=progress_on,
+                              stall_timeout=args.stall_timeout,
+                              card=card)
 
 
 async def _run_all(args: argparse.Namespace) -> None:
     progress_on = args.with_wiki and not args.no_progress
+    cards = _resolve_cards(args)
+    total = len(args.ops)
     for run in range(args.runs):
         out_dir = REPO_ROOT / "output" / args.model_name / "claude" / f"run{run}"
         out_dir.mkdir(parents=True, exist_ok=True)
+        if args.runs > 1:
+            print(f"\n{_BAR}\n run{run}/{args.runs - 1} 开始 · {total} 算子 · {len(cards)} 路并发\n{_BAR}")
+
+        # 本轮所有算子入队, 起 len(cards) 个 card-worker 并发消费; 每个 worker 把算子钉在
+        # 自己那张卡上跑上板 loop。动态负载均衡: 哪张卡先空就接下一个算子。
+        queue: asyncio.Queue = asyncio.Queue()
         for op in args.ops:
-            try:
-                progress_path = str((out_dir / f"{op}.progress.md").resolve()) if progress_on else None
-                prompt = assemble_full_prompt(
-                    op,
-                    with_wiki=args.with_wiki,
-                    wiki_mode=args.wiki_mode,
-                    include_optional=not args.no_optional,
-                    extra_prompts=args.extra_prompt or [],
-                    with_device=args.with_device,
-                    max_device_iters=args.device_iterations,
-                    with_progress=progress_on,
-                    progress_path=progress_path,
-                    example=args.example,
-                )
-                device_cb = None
-                if args.with_device:
-                    device_cb = make_device_callback(
-                        args.device_eval_url, op, args.alias, args.device_id,
-                        args.device_poll_interval, args.device_eval_timeout,
-                    )
-                await generate_one(prompt, out_dir, op,
-                                   timeout=args.timeout,
-                                   with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
-                                   device_callback=device_cb,
-                                   max_device_iters=args.device_iterations,
-                                   force=args.force,
-                                   with_progress=progress_on,
-                                   stall_timeout=args.stall_timeout)
-            except Exception as e:
-                print(f"[ERROR] {op}: {type(e).__name__}: {e}")
+            queue.put_nowait(op)
+
+        recs: list = []
+        done = 0  # 完成计数 (单线程 event-loop, 无需锁)
+
+        async def card_worker(card: int) -> None:
+            nonlocal done
+            while True:
+                try:
+                    op = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    rec = await _run_op(args, out_dir, op, card, progress_on)
+                except Exception as e:
+                    rec = {"op": op, "card": card, "status": "ERR",
+                           "note": f"{type(e).__name__}: {e}"}
+                recs.append(rec)
+                done += 1
+                # 每个算子完成时的单行结算 (带 [k/N] 进度), 交错也对得上
+                g = _GLYPH.get(rec.get("status", "ERR"), "?")
+                t = f"{rec.get('elapsed', 0):.0f}s"
+                bits = [t]
+                if rec.get("tries"):
+                    bits.append(f"tries={rec['tries']}")
+                if rec.get("case_total"):
+                    bits.append(f"pass={rec.get('best', 0)}/{rec['case_total']}")
+                if rec.get("cost"):
+                    bits.append(f"${rec['cost']:.4f}")
+                if rec.get("note"):
+                    bits.append(rec["note"])
+                print(f"  {g} [{done:>2}/{total}] [{_tag(card, op)}] {' · '.join(bits)}")
+                queue.task_done()
+
+        t0 = time.time()
+        await asyncio.gather(*[card_worker(c) for c in cards])
+        _print_run_summary(run, out_dir, recs, time.time() - t0)
 
 
 def main() -> None:
@@ -241,7 +370,12 @@ def main() -> None:
                         help="cann-eval-web alias (--with-device 用; 不传则 fallback 到 --model-name. "
                              "决定 cann-eval-web group_id 用作多版本 tracking)")
     parser.add_argument("--device-id", type=int, default=0,
-                        help="cann-eval-web 提交时占用的 NPU 卡号 (0-15), 默认 0")
+                        help="cann-eval-web 提交时占用的 NPU 卡号 (0-15), 默认 0 (单卡)")
+    parser.add_argument("--device-ids", type=int, nargs="+", default=None,
+                        help="多卡并发: 指定一组卡 (如 --device-ids 8 9 10 11), 并发数=卡数, "
+                             "上限 8。每个算子钉在一张卡上跑上板 loop, 动态负载均衡 (哪张卡先空 "
+                             "就接下一个)。不传则单卡 (--device-id)。cann-eval-web 会按提交的 "
+                             "device_id 跑该卡 (越界会被服务端夹回其卡池)。")
     parser.add_argument("--device-poll-interval", type=float, default=5.0,
                         help="轮询 cann-eval-web job status 间隔秒, 默认 5")
     parser.add_argument("--device-eval-timeout", type=float, default=3900.0,
@@ -278,20 +412,36 @@ def main() -> None:
                   f"+ 300s baseline). 自动调高到 {estimated}s.")
             args.timeout = estimated
 
-    print(f"Model     : {args.model_name}")
-    print(f"Ops ({len(args.ops)}) : {args.ops}")
-    print(f"Runs      : {args.runs}")
-    print(f"Timeout   : {args.timeout}s (stall watchdog: "
-          f"{args.stall_timeout if args.stall_timeout > 0 else 'OFF'}{'s' if args.stall_timeout > 0 else ''})")
-    print(f"With Wiki : {args.with_wiki}" + (f" ({args.wiki_mode})" if args.with_wiki else ""))
+    # 算子名列宽随本批最长算子名自适应 (汇总表/逐行标签对齐用)
+    global _OP_W
+    _OP_W = max(_OP_W, min(28, max((len(o) for o in args.ops), default=12) + 1))
+
+    _cards = _resolve_cards(args)
     progress_on = args.with_wiki and not args.no_progress
-    print(f"Progress  : {'ON' if progress_on else 'OFF'}"
-          + (" (默认随 --with-wiki 开)" if progress_on else ""))
-    print(f"With Device: {args.with_device}" +
-          (f" (max_iters={args.device_iterations}, eval={args.device_eval_url}, "
-           f"alias={args.alias}, device_id={args.device_id})" if args.with_device else ""))
-    print(f"Optional  : {'OFF' if args.no_optional else 'ON'}"
-          f"{' + ' + str(len(args.extra_prompt)) + ' extra' if args.extra_prompt else ''}")
+    stall = f"{args.stall_timeout:.0f}s" if args.stall_timeout > 0 else "OFF"
+    wiki = f"{args.wiki_mode}" + (f" + progress" if progress_on else "") if args.with_wiki else "OFF"
+    if args.with_device:
+        device = (f"ON · max_iters={args.device_iterations} · {args.device_eval_url} "
+                  f"· alias={args.alias}")
+    else:
+        device = "OFF"
+    optional = ("OFF" if args.no_optional else "ON") + \
+               (f" + {len(args.extra_prompt)} extra" if args.extra_prompt else "")
+
+    def _row(k: str, v: str) -> str:
+        return f"│ {k:<10}: {v}"
+
+    print(_BAR)
+    print(f" cpk-gen-claude · {args.model_name}")
+    print(_BAR)
+    print(_row("Ops", f"{len(args.ops)} 个 → {' '.join(args.ops)}"))
+    print(_row("Cards", f"{_cards}  (并发 {len(_cards)} 路)"))
+    print(_row("Runs", str(args.runs)))
+    print(_row("Timeout", f"{args.timeout}s  (stall watchdog {stall})"))
+    print(_row("Wiki", wiki))
+    print(_row("Device", device))
+    print(_row("Optional", optional))
+    print(_BAR)
 
     asyncio.run(_run_all(args))
 

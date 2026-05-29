@@ -26,7 +26,10 @@ BACKEND="${BACKEND:-cc}"             # cc | openai (env 可覆盖)
 MODEL_NAME="newWikiandPrompt"       # 输出子目录名, 区分实验 (output/<MODEL_NAME>/...)
 
 # ---- cc backend 配置 (BACKEND=cc 时生效) -------------------------------
-DEVICE_ID=0                          # 上板占用的 NPU 卡号 (0-15)
+# 多卡并发: 列一组卡, 并发路数 = 卡数 (上限 8). 算子塞进队列动态负载均衡——
+# 哪张卡先空闲就接下一个算子. agent 评测服务用 8-15, human 用 0-7.
+# env 可覆盖: DEVICE_IDS="8 9 10 11" ./scripts/run_eval.sh
+DEVICE_IDS=(${DEVICE_IDS:-8 9 10 11 12 13 14 15})   # 上板占用的 NPU 卡组
 DEVICE_ITERATIONS=10                 # try_kernel 上限次数 (模型最多上板几次)
 
 # ---- openai backend 配置 (BACKEND=openai 时生效) -----------------------
@@ -114,7 +117,7 @@ echo "  backend           : ${BACKEND}"
 echo "  model-name        : ${MODEL_NAME}"
 case "${BACKEND}" in
   cc)
-    echo "  device-id         : ${DEVICE_ID}"
+    echo "  device-ids        : ${DEVICE_IDS[*]} (并发 ${#DEVICE_IDS[@]} 路)"
     echo "  device-iterations : ${DEVICE_ITERATIONS}"
     echo "  with-wiki         : on"
     echo "  with-device       : on"
@@ -139,7 +142,7 @@ case "${BACKEND}" in
       --ops "${OPS[@]}" \
       --with-wiki \
       --with-device \
-      --device-id "${DEVICE_ID}" \
+      --device-ids "${DEVICE_IDS[@]}" \
       --device-iterations "${DEVICE_ITERATIONS}" \
       --model-name "${MODEL_NAME}"
     ;;
