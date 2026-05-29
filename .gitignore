@@ -23,6 +23,7 @@ prompts/optional/_*.md
 
 # prompt测试产物
 prompt_test.md
+prompt_test.openai.md
 
 # 其他
 .claude-log
