@@ -198,6 +198,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         device_eval_callback=device_callback,
         max_device_iters=max_device_iters,
         stall_timeout=effective_stall,
+        card=card,
     )
     elapsed = time.time() - start
 

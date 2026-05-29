@@ -66,13 +66,19 @@ def _is_limit_signal(msg: Any) -> bool:
 def _make_kernel_server(
     capture: dict[str, Any],
     *,
+    op: str = "",
+    card: int = -1,
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
 ):
     """Build the in-process MCP server. 当 device_eval_callback 提供时多注册一个
     try_kernel 工具, 同时给 submit_kernel_4string 加 "必须先 try 一次" 硬门槛.
+
+    op/card 仅用于打屏标签 (并发跑多算子时, 上板日志要能看出是哪个算子/哪张卡)。
     """
     schema = {name: str for name in EXPECTED_FIELDS}
+    # 并发下日志交错, 每行带 `[cN 算子]` 前缀才对得上 (与 cpk-gen 主打屏一致)
+    _lbl = (f"c{card} {op}" if card is not None and card >= 0 else op) or "?"
 
     @tool(
         "submit_kernel_4string",
@@ -110,7 +116,7 @@ def _make_kernel_server(
         async def try_kernel(args: dict[str, Any]) -> dict[str, Any]:
             tc = capture.get("try_count", 0)
             if tc >= max_device_iters:
-                print(f"[TRY {tc + 1}] 达上限 {max_device_iters}, 拒绝", flush=True)
+                print(f"  [{_lbl}] [TRY {tc + 1}] 达上限 {max_device_iters}, 拒绝", flush=True)
                 return {
                     "content": [{"type": "text", "text":
                         f"try_kernel 调用次数已达上限 ({max_device_iters}). "
@@ -121,13 +127,13 @@ def _make_kernel_server(
             attempt = tc + 1
             capture["try_count"] = attempt
             fields = {k: args[k] for k in EXPECTED_FIELDS}
-            print(f"[TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...", flush=True)
+            print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...", flush=True)
             try:
                 verdict = await device_eval_callback(fields, attempt)
             except Exception as e:  # noqa: BLE001
                 import traceback
                 tb = traceback.format_exc()
-                print(f"[TRY {attempt}/{max_device_iters}] FAIL (client error): {type(e).__name__}: {e}", flush=True)
+                print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] FAIL (client error): {type(e).__name__}: {e}", flush=True)
                 print(f"          traceback:\n{tb}", flush=True)
                 return {
                     "content": [{"type": "text", "text":
@@ -150,7 +156,7 @@ def _make_kernel_server(
             # 实时打印上板结果, 不等 query 结束
             v_err = getattr(verdict, "error", None)
             if v_err:
-                print(f"[TRY {attempt}/{max_device_iters}] CLIENT-ERR: {v_err} "
+                print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] CLIENT-ERR: {v_err} "
                       f"(剩余 {remaining})", flush=True)
             else:
                 v = getattr(verdict, "verdict", "unknown")
@@ -158,7 +164,7 @@ def _make_kernel_server(
                 ct = getattr(verdict, "case_total", 0)
                 jid = getattr(verdict, "job_id", "")
                 summary = getattr(verdict, "summary", "")[:200]
-                print(f"[TRY {attempt}/{max_device_iters}] {v} cases={cp}/{ct} "
+                print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] {v} cases={cp}/{ct} "
                       f"job={jid} (剩余 {remaining})", flush=True)
                 if summary and v != "passed":
                     print(f"          summary: {summary}", flush=True)
@@ -202,6 +208,7 @@ async def run_generation(
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
     stall_timeout: float = 900.0,
+    card: int = -1,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
@@ -213,6 +220,7 @@ async def run_generation(
     """
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
+                                 op=op, card=card,
                                  device_eval_callback=device_eval_callback,
                                  max_device_iters=max_device_iters)
 
