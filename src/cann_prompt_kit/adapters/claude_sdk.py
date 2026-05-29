@@ -68,6 +68,8 @@ def _make_kernel_server(
     *,
     op: str = "",
     card: int = -1,
+    out_dir: str | None = None,
+    save_tries: bool = True,
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
 ):
@@ -75,6 +77,8 @@ def _make_kernel_server(
     try_kernel 工具, 同时给 submit_kernel_4string 加 "必须先 try 一次" 硬门槛.
 
     op/card 仅用于打屏标签 (并发跑多算子时, 上板日志要能看出是哪个算子/哪张卡)。
+    out_dir + save_tries: 每次上板 (try_kernel) 把那一版 kernel 存成
+    <op>.try<N>.txt, 留住每次迭代的源码 (最终 submit 的仍是 <op>.txt)。
     """
     schema = {name: str for name in EXPECTED_FIELDS}
     # 并发下日志交错, 每行带 `[cN 算子]` 前缀才对得上 (与 cpk-gen 主打屏一致)
@@ -127,6 +131,13 @@ def _make_kernel_server(
             attempt = tc + 1
             capture["try_count"] = attempt
             fields = {k: args[k] for k in EXPECTED_FIELDS}
+            # 存下这次上板的 kernel 源码 (<op>.try<N>.txt), 失败/崩溃也留得住
+            if save_tries and out_dir:
+                try:
+                    (Path(out_dir) / f"{op}.try{attempt}.txt").write_text(
+                        render_kernel_text(fields), encoding="utf-8")
+                except Exception:  # noqa: BLE001
+                    pass
             print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...", flush=True)
             try:
                 verdict = await device_eval_callback(fields, attempt)
@@ -209,6 +220,8 @@ async def run_generation(
     max_device_iters: int = 0,
     stall_timeout: float = 900.0,
     card: int = -1,
+    out_dir: str | None = None,
+    save_tries: bool = True,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
@@ -221,6 +234,7 @@ async def run_generation(
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
                                  op=op, card=card,
+                                 out_dir=out_dir, save_tries=save_tries,
                                  device_eval_callback=device_eval_callback,
                                  max_device_iters=max_device_iters)
 

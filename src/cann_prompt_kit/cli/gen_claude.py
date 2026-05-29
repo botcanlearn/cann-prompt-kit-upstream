@@ -185,7 +185,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_progress: bool = False,
                        stall_timeout: float = 900.0,
                        card: int = -1,
-                       sdk_retries: int = 1) -> dict:
+                       sdk_retries: int = 1,
+                       save_tries: bool = True) -> dict:
     """生成单算子, 返回一条 result record (供汇总表用)。"""
     rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
@@ -230,6 +231,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             max_device_iters=max_device_iters,
             stall_timeout=effective_stall,
             card=card,
+            out_dir=str(out_dir),
+            save_tries=save_tries,
         )
         attempt += 1
         append_metric(out_dir, result)  # 每次尝试都记一条 (崩溃那次的 cost 也算进去)
@@ -316,7 +319,8 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               with_progress=progress_on,
                               stall_timeout=args.stall_timeout,
                               card=card,
-                              sdk_retries=args.sdk_retries)
+                              sdk_retries=args.sdk_retries,
+                              save_tries=args.save_tries)
 
 
 async def _run_all(args: argparse.Namespace) -> None:
@@ -428,6 +432,9 @@ def main() -> None:
                              "metric.error='stalled: ...'. 0 = 关闭看门狗. "
                              "必须 > --device-eval-timeout, 否则 try_kernel 阻塞等 eval "
                              "期间无 stream 消息会被误判成死锁 (开性能后 eval 更慢, 尤其要留够)")
+    parser.add_argument("--save-tries", action=argparse.BooleanOptionalAction, default=True,
+                        help="每次上板 (try_kernel) 把那一版 kernel 存成 <op>.try<N>.txt "
+                             "(默认开; --no-save-tries 关闭)。最终 submit 的仍是 <op>.txt")
     parser.add_argument("--sdk-retries", type=int, default=1,
                         help="单算子没产出 kernel (fields 为空) 时自动重试次数, 默认 1. "
                              "覆盖: 瞬时崩溃 (CLI EMFILE/连接断/桥死锁) + 模型跑完没调 submit. "
