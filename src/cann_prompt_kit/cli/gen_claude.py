@@ -181,7 +181,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
     if with_wiki:
         feats.append(f"wiki/{wiki_mode}")
     if device_callback is not None:
-        feats.append(f"device×{max_device_iters}")
+        feats.append(f"上板≤{max_device_iters}轮")
     if with_progress:
         feats.append("progress")
     print(f"  {_GLYPH['START']} [{_tag(card, op)}] 启动 · {' · '.join(feats)}")
