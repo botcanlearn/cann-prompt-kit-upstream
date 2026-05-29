@@ -115,27 +115,43 @@ BACKEND=openai OPENAI_BASE_URL=http://192.168.1.5:8000/v1 ./scripts/run_eval.sh 
 ## 改 prompt 改哪里
 
 ```
-prompts/
-├── fixed/                                  # 仓 ship 的固定核心 (改前想清楚)
-│   ├── contracts/4string_direct_launch.md  # 4-string 字段契约
-│   ├── rules/{anti_hack, counter_examples, ascendc_pitfalls}.md
-│   ├── sections/{one_shot, algorithm_spec}.md
-│   ├── directives/{plain_stdout, mcp_submit_tool}.md
-│   └── main_assembly.md                    # 整体壳, {{BLOCK}} 占位拼装
-├── ops/                                    # 算子库 (53 个, 一算子一目录, 完全自包含)
-│   ├── level1/   (8 ops, elementwise)
-│   ├── level2/  (16 ops, norm/reduction/sort 等)
-│   ├── level3/  (21 ops, matmul/conv/MoE 等)
-│   └── level4/   (8 ops, attention/RNN/融合算子)
-│   每个 op 含: proto.yaml + golden.py + cases.yaml + desc.md
-├── examples/add/                           # one-shot 示例 (add 4 文件)
-└── optional/                               # 用户自定义, 加 .md 即生效
-    └── README.md                           # 怎么写 + cli 控制
+prompts/                                    # ops / examples / fixed 均按评测集分两子目录
+├── fixed/
+│   ├── cann_bench/                         # cann-bench (4-string 直调) 固定核心
+│   │   ├── contracts/4string_direct_launch.md
+│   │   ├── rules/{anti_hack, counter_examples}.md
+│   │   ├── sections/{one_shot, algorithm_spec}.md
+│   │   ├── directives/{plain_stdout, mcp_submit_tool, device_loop, progress_log}.md
+│   │   └── main_assembly.md                # cann-bench 壳, {{BLOCK}} 占位拼装
+│   └── multikernelbench/                   # MKB (6-string 注册) 固定核心 (文本逐字搬自 AKB)
+│       ├── contracts/6block_registration.md
+│       ├── rules/{anti_hack, counter_examples}.md
+│       ├── sections/{algorithm_spec, one_shot}.md
+│       ├── directives/{plain_stdout, mcp_submit_tool}.md
+│       ├── task_preamble.md
+│       └── main_assembly.md                # MKB 壳 (结构对齐 cann-bench)
+├── ops/
+│   ├── cann_bench/                         # 算子库 (53, 一算子一目录: proto.yaml + desc.md)
+│   │   └── level{1..4}/
+│   └── multikernelbench/                   # 算子库 (300, <category>/<op>.py PyTorch 参考 Model)
+│       ├── <15 个 category>/<op>.py
+│       └── selected_ops.yaml / selected_ops_smoke.yaml   # 选择清单
+├── examples/
+│   ├── cann_bench/{sqrt,add}/              # cann-bench one-shot 示例
+│   └── multikernelbench/                   # MKB few-shot 配对 (cuda_model_* + ascendc_new_model_*)
+└── optional/                               # 用户自定义, 加 .md 即生效 (两套共享)
+    └── README.md
 ```
 
 **占位符**: `{{key}}` 双花括号 (避开 C++/cmake 单花括号冲突).
 
-**新增算子**: 在 `prompts/ops/levelN/<op>/` 放四件套 (proto.yaml / golden.py / cases.yaml / desc.md), 立即可用.
+**评测集路由**: 启动命令按**算子名**自动判断走哪套。两套同名时 cann-bench 优先;
+MKB 同名版本 (sigmoid / softmax / gelu / gather / scatter / group_norm / rms_norm /
+cross_entropy_loss / gru / lstm) 用别名 `<op>_mkb` 路由 (prompt 内算子名仍是原名)。
+
+**新增 cann-bench 算子**: 在 `prompts/ops/cann_bench/levelN/<op>/` 放 proto.yaml + desc.md, 立即可用.
+
+**新增 MKB 算子**: 在 `prompts/ops/multikernelbench/<category>/<op>.py` 放 PyTorch 参考 Model, 立即可用.
 
 **从 cann-bench 同步算子库** (当上游 tasks/ 有新增):
 
@@ -144,9 +160,9 @@ CB=/path/to/cann-bench KIT=/path/to/cann-prompt-kit
 for lvl in level1 level2 level3 level4; do
     for op_dir in $CB/tasks/$lvl/*/; do
         op_name=$(basename "$op_dir")
-        dst=$KIT/prompts/ops/$lvl/$op_name
+        dst=$KIT/prompts/ops/cann_bench/$lvl/$op_name
         mkdir -p "$dst"
-        for f in proto.yaml golden.py cases.yaml desc.md; do
+        for f in proto.yaml desc.md; do
             [ -f "$op_dir/$f" ] && cp "$op_dir/$f" "$dst/$f"
         done
     done

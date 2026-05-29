@@ -23,6 +23,7 @@ from cann_prompt_kit.prompt.op_spec import (
     dtype_suffix,
     load_one_shot_example,
     load_op_spec,
+    resolve_eval_set,
 )
 from cann_prompt_kit.wiki import wiki_prompt_parts
 
@@ -30,18 +31,18 @@ from cann_prompt_kit.wiki import wiki_prompt_parts
 def _render_4string_contract(spec: dict, directive: str) -> str:
     # 提交方式 (mcp_submit_tool / plain_stdout) 渲染到契约尾部的 {{SUBMIT_DIRECTIVE}}
     return render_template(
-        load_md("fixed/contracts/4string_direct_launch"),
+        load_md("fixed/cann_bench/contracts/4string_direct_launch"),
         func_name=spec["func_name"],
         FUNC_UPPER=spec["func_name"].upper(),
         schema_str=spec["schema_str"],
         dtype_suffix=", ".join(dtype_suffix(d) for d in spec["supported_dtypes"]) or "float, half",
-        SUBMIT_DIRECTIVE=load_md(f"fixed/directives/{directive}").rstrip("\n"),
+        SUBMIT_DIRECTIVE=load_md(f"fixed/cann_bench/directives/{directive}").rstrip("\n"),
     )
 
 
 def _render_one_shot(example: str = DEFAULT_EXAMPLE) -> str:
     return render_template(
-        load_md("fixed/sections/one_shot"),
+        load_md("fixed/cann_bench/sections/one_shot"),
         example_name=example,
         **load_one_shot_example(example),
     )
@@ -50,16 +51,19 @@ def _render_one_shot(example: str = DEFAULT_EXAMPLE) -> str:
 def _render_algorithm_spec(spec: dict) -> str:
     # 只嵌入 desc.md (proto/golden/cases 不再展示); 模板用代码块包裹避免扰乱层级.
     return render_template(
-        load_md("fixed/sections/algorithm_spec"),
+        load_md("fixed/cann_bench/sections/algorithm_spec"),
         desc_md=spec["desc_md"],
     )
 
 
-def _render_progress(op_name: str, progress_path: str) -> str:
+def _render_progress(op_name: str, progress_path: str,
+                     fixed_prefix: str = "fixed/cann_bench") -> str:
     """渲染 wiki 反馈复盘 directive (progress_log). 去掉其自带的首尾 `---` 分隔线,
-    因为本结构下它放进 `# 附加任务` 章节, 不需要旧 flat 布局的分隔线."""
+    因为本结构下它放进 `# 附加任务` 章节, 不需要旧 flat 布局的分隔线.
+
+    fixed_prefix: 评测集固定块前缀 (cann-bench / MKB 各有一份内容一致的副本)。"""
     pl = render_template(
-        load_md("fixed/directives/progress_log"),
+        load_md(f"{fixed_prefix}/directives/progress_log"),
         progress_path=progress_path,
         op=op_name,
     ).strip()
@@ -76,6 +80,7 @@ def build_workflow_chapter(
     wiki_mode: str = "skill",
     with_device: bool,
     max_device_iters: int = 0,
+    fixed_prefix: str = "fixed/cann_bench",
 ) -> str:
     """组装 `# WORKFLOW 工作流` 章节. 仅当 with_wiki 或 with_device 时非空.
 
@@ -110,7 +115,7 @@ def build_workflow_chapter(
 
     if with_device:
         device_md = render_template(
-            load_md("fixed/directives/device_loop"),
+            load_md(f"{fixed_prefix}/directives/device_loop"),
             max_iters=str(max_device_iters),
         ).strip()
         parts += ["", "## Device测试代码的注意事项", "", device_md]
@@ -146,7 +151,27 @@ def build_prompt(
     with_progress/progress_path:
                       控制 `# 附加任务` 是否注入 wiki 反馈复盘 (progress_log) directive.
                       with_progress=True 时 progress_path 必填 (复盘日志落盘绝对路径).
+
+    按算子名路由评测集: MKB 算子走 _build_prompt_mkb (6-string 注册模式, 独立的壳),
+    cann-bench 算子走下面的现有路径 (4-string 直调模式, 文本逐字节不变)。
     """
+    eval_set, real_op = resolve_eval_set(op_name)
+    if eval_set == "mkb":
+        # MKB 与 cann-bench 共享同一套 WORKFLOW (wiki + device) 与 # 附加任务 (progress_log),
+        # 行为完全一致; 仅 TASK 概述 / 契约 / 算法规格 / 红线 / 示例代码 这些块按评测集不同。
+        return _build_prompt_mkb(
+            real_op,
+            directive=directive,
+            include_optional=include_optional,
+            extra_prompts=extra_prompts,
+            with_wiki=with_wiki,
+            wiki_mode=wiki_mode,
+            with_device=with_device,
+            max_device_iters=max_device_iters,
+            with_progress=with_progress,
+            progress_path=progress_path,
+        )
+
     spec = load_op_spec(op_name)
 
     optional_block = ""
@@ -180,16 +205,118 @@ def build_prompt(
         # WORKFLOW 非空时自带尾部空行, 让 main_assembly.md 里 `{{WORKFLOW}}# 红线` 贴合;
         # 为空时整章消失 (紧跟 # 红线).
         "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
-        "ANTI_HACK_RULES": load_md("fixed/rules/anti_hack").rstrip("\n"),
-        "COUNTER_EXAMPLES": load_md("fixed/rules/counter_examples").rstrip("\n"),
+        "ANTI_HACK_RULES": load_md("fixed/cann_bench/rules/anti_hack").rstrip("\n"),
+        "COUNTER_EXAMPLES": load_md("fixed/cann_bench/rules/counter_examples").rstrip("\n"),
         "ONE_SHOT": _render_one_shot(example).rstrip("\n"),
         "OPTIONAL_BLOCKS": optional_final,
     }
     return render_template(
-        load_md("fixed/main_assembly"),
+        load_md("fixed/cann_bench/main_assembly"),
         func_name=spec["func_name"],
         FUNC_UPPER=spec["func_name"].upper(),
         schema_str=spec["schema_str"],
         supported_dtypes=", ".join(spec["supported_dtypes"]),
         **blocks,
     )
+
+
+# ===========================================================================
+# MultiKernelBench (MKB) 路径 —— 6-string 注册模式, 独立的壳。
+# 块文本逐字搬自 AKB (fixed/multikernelbench/*), 仅按本仓壳结构/顺序重排。
+# ===========================================================================
+
+def _render_mkb_algorithm_spec(spec: dict) -> str:
+    # 嵌入 reference Model 源码 + (可选) 自动抽取的 schema 块 + task 行。
+    return render_template(
+        load_md("fixed/multikernelbench/sections/algorithm_spec"),
+        arc_src=spec["arc_src"],
+        schema_block=spec["schema_block"],
+        op_custom=spec["op_custom"],
+        pascal=spec["pascal"],
+    )
+
+
+def _render_mkb_contract(directive: str) -> str:
+    return render_template(
+        load_md("fixed/multikernelbench/contracts/6block_registration"),
+        SUBMIT_DIRECTIVE=load_md(f"fixed/multikernelbench/directives/{directive}").rstrip("\n"),
+    )
+
+
+def _render_mkb_one_shot(spec: dict) -> str:
+    """有同类别 few-shot 示例才出 one-shot 段 (带 # 示例代码 标题); 否则空串。"""
+    if not spec.get("example_new_arch_src"):
+        return ""
+    body = render_template(
+        load_md("fixed/multikernelbench/sections/one_shot"),
+        example_op_custom=spec["example_op_custom"],
+        example_new_arch_src=spec["example_new_arch_src"],
+    ).rstrip("\n")
+    return "# 示例代码（仅作格式模板，不是你的算子）\n\n" + body
+
+
+def _build_prompt_mkb(
+    op_name: str,
+    *,
+    directive: str = "plain_stdout",
+    include_optional: bool = True,
+    extra_prompts: list[str] | None = None,
+    with_wiki: bool = False,
+    wiki_mode: str = "skill",
+    with_device: bool = False,
+    max_device_iters: int = 0,
+    with_progress: bool = False,
+    progress_path: str | None = None,
+) -> str:
+    """构建一个 MKB 算子的完整 prompt (注册算子开发模式, 6 个源码字符串)。
+
+    壳结构与 cann-bench 一致 (# 任务 / ## ALGORITHM SPEC / ## OUTPUT CONTRACT /
+    # WORKFLOW / # 红线 / # 示例代码 / # 附加任务)。其中 WORKFLOW (wiki + device) 与
+    # 附加任务 (progress_log) 与 cann-bench 行为完全一致 (固定块在 fixed/multikernelbench/
+    下有一份内容一致的副本); 仅 TASK 概述 / 契约 / 算法规格 / 红线 / 示例代码 按评测集不同。
+    """
+    from cann_prompt_kit.prompt.mkb_spec import load_mkb_op_spec
+
+    spec = load_mkb_op_spec(op_name)
+    fixed_prefix = "fixed/multikernelbench"
+
+    optional_block = ""
+    if include_optional:
+        optional_block = scan_optional()
+    if extra_prompts:
+        extra_block = load_extra(extra_prompts)
+        if extra_block:
+            optional_block = (optional_block + "\n\n" + extra_block).strip() if optional_block else extra_block
+
+    workflow_block = build_workflow_chapter(
+        with_wiki=with_wiki,
+        wiki_mode=wiki_mode,
+        with_device=with_device,
+        max_device_iters=max_device_iters,
+        fixed_prefix=fixed_prefix,
+    )
+
+    # # 附加任务 = wiki 复盘 (progress_log) + 用户自定义 optional 块; 与 cann-bench 一致。
+    addon_parts: list[str] = []
+    if with_progress:
+        if not progress_path:
+            raise ValueError("with_progress=True 时必须传 progress_path")
+        addon_parts.append(_render_progress(op_name, progress_path, fixed_prefix=fixed_prefix))
+    if optional_block:
+        addon_parts.append(optional_block.rstrip("\n"))
+    optional_final = ("# 附加任务\n\n" + "\n\n".join(addon_parts)) if addon_parts else ""
+
+    one_shot = _render_mkb_one_shot(spec)
+
+    blocks = {
+        "TASK_PREAMBLE": load_md(f"{fixed_prefix}/task_preamble").rstrip("\n"),
+        "ALGORITHM_SPEC": _render_mkb_algorithm_spec(spec).rstrip("\n"),
+        "OUTPUT_CONTRACT": _render_mkb_contract(directive).rstrip("\n"),
+        "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
+        "ANTI_HACK_RULES": load_md(f"{fixed_prefix}/rules/anti_hack").rstrip("\n"),
+        "COUNTER_EXAMPLES": load_md(f"{fixed_prefix}/rules/counter_examples").rstrip("\n"),
+        "ONE_SHOT": (one_shot + "\n\n") if one_shot else "",
+        "OPTIONAL_BLOCKS": optional_final,
+    }
+    out = render_template(load_md(f"{fixed_prefix}/main_assembly"), **blocks)
+    return out.rstrip("\n") + "\n"

@@ -12,7 +12,7 @@ from typing import Optional
 
 import yaml
 
-from cann_prompt_kit import OPS_ROOT, EXAMPLES_DIR, DEFAULT_EXAMPLE
+from cann_prompt_kit import CANN_BENCH_OPS_ROOT, CANN_BENCH_EXAMPLES_DIR, DEFAULT_EXAMPLE
 
 _FUNC_NAME_RE = re.compile(r"^\s*(\w+)\s*\(")
 LEVELS = ("level1", "level2", "level3", "level4")
@@ -39,7 +39,7 @@ def _extract_func_name(schema_str: str) -> str:
 
 
 def locate_op_dir(op_name: str, ops_root: Path | None = None) -> Path:
-    root = ops_root or OPS_ROOT
+    root = ops_root or CANN_BENCH_OPS_ROOT
     for lvl in LEVELS:
         cand = root / lvl / op_name
         if cand.is_dir():
@@ -50,8 +50,8 @@ def locate_op_dir(op_name: str, ops_root: Path | None = None) -> Path:
 
 
 def list_ops(ops_root: Path | None = None) -> list[str]:
-    """列出 prompts/ops/level*/ 下所有算子名."""
-    root = ops_root or OPS_ROOT
+    """列出 prompts/ops/cann_bench/level*/ 下所有算子名."""
+    root = ops_root or CANN_BENCH_OPS_ROOT
     names = []
     for lvl in LEVELS:
         d = root / lvl
@@ -132,16 +132,16 @@ def load_op_spec(op_name: str, *, ops_root: Path | None = None, max_cases: int =
 
 
 def list_examples(examples_dir: Path | None = None) -> list[str]:
-    """列出 prompts/examples/ 下所有 one-shot 示例名 (子目录名)."""
-    d = examples_dir or EXAMPLES_DIR
+    """列出 prompts/examples/cann_bench/ 下所有 one-shot 示例名 (子目录名)."""
+    d = examples_dir or CANN_BENCH_EXAMPLES_DIR
     if not d.is_dir():
         return []
     return sorted(c.name for c in d.iterdir() if c.is_dir())
 
 
 def locate_example_dir(example: str, examples_dir: Path | None = None) -> Path:
-    """定位 one-shot 示例目录 prompts/examples/<example>/; 不存在则报错 (含可用列表)."""
-    root = examples_dir or EXAMPLES_DIR
+    """定位 one-shot 示例目录 prompts/examples/cann_bench/<example>/; 不存在则报错 (含可用列表)."""
+    root = examples_dir or CANN_BENCH_EXAMPLES_DIR
     d = root / example
     if not d.is_dir():
         avail = list_examples(examples_dir)
@@ -178,3 +178,33 @@ def load_one_shot_example(example: str = DEFAULT_EXAMPLE, *, examples_dir: Path 
         "plugin_src":   _req(f"op_plugin/{example}_plugin.cpp"),
         "cmake_src":    _req("CMakeLists.txt"),
     }
+
+
+def resolve_eval_set(op_name: str) -> tuple[str, str]:
+    """按算子名路由到评测集, 返回 (eval_set, real_op_name)。
+
+    eval_set ∈ {'cann_bench', 'mkb'}。规则 (与用户决策一致):
+      1. cann-bench 优先: 裸名命中 cann-bench 即走 cann-bench (10 个同名算子也归此)。
+      2. 精确命中 MKB 名 (含极少数字面以 '_mkb' 结尾的算子)。
+      3. MKB 别名: 形如 '<op>_mkb' 且 <op> 是 MKB 算子 → 走 MKB 的 <op>
+         (供被 cann-bench 同名遮蔽的 MKB 算子路由; prompt 内算子名仍是 <op>, 不带别名后缀)。
+    都不命中则 FileNotFoundError。
+    """
+    from cann_prompt_kit.prompt.mkb_spec import list_mkb_ops
+
+    cb = set(list_ops())
+    mkb = set(list_mkb_ops())
+
+    if op_name in cb:
+        return ("cann_bench", op_name)
+    if op_name in mkb:
+        return ("mkb", op_name)
+    if op_name.endswith("_mkb"):
+        base = op_name[: -len("_mkb")]
+        if base in mkb:
+            return ("mkb", base)
+    raise FileNotFoundError(
+        f"算子 '{op_name}' 在 cann-bench (prompts/ops/cann_bench/level*) "
+        f"和 MultiKernelBench (prompts/ops/multikernelbench/<category>) 下都未找到。"
+        f"提示: MKB 中与 cann-bench 同名的算子用别名 '<op>_mkb' 路由。"
+    )

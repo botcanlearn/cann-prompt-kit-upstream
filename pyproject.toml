@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cann-prompt-kit"
 version = "0.1.0"
-description = "Prompt kit for LLM-generated cann-bench direct-launch ops (4-string .txt)"
+description = "Prompt kit for LLM-generated AscendC ops: cann-bench direct-launch (4-string) + MultiKernelBench registration (6-string)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,7 +15,10 @@ dependencies = [
 [project.optional-dependencies]
 claude = ["claude-agent-sdk>=0.1.0"]
 openai = ["openai>=1.0"]
-all = ["claude-agent-sdk>=0.1.0", "openai>=1.0"]
+# MultiKernelBench prompt 构建: schema_extractor 从 reference Model 自动抽取算子签名需要 torch。
+# 不装 torch 也能跑 (schema 块降级为一行说明, reference 源码本身已承载规格)。
+mkb = ["torch"]
+all = ["claude-agent-sdk>=0.1.0", "openai>=1.0", "torch"]
 
 [project.scripts]
 cpk-gen-claude = "cann_prompt_kit.cli.gen_claude:main"

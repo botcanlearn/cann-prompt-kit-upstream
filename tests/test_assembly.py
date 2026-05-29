@@ -39,7 +39,7 @@ def test_render_template_doesnt_touch_single_braces():
 
 
 def test_load_md_fixed():
-    md = load_md("fixed/rules/anti_hack")
+    md = load_md("fixed/cann_bench/rules/anti_hack")
     assert "ANTI-HACK RULES" in md
 
 
