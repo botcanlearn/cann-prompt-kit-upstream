@@ -150,13 +150,42 @@ def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
     return cb
 
 
+# 这些"瞬时/基础设施"错误的标记 (仅用于重试时的日志措辞): CLI 崩溃 (含 EMFILE /
+# inotify 耗尽那种 "error result")、CLI 找不到/连接断/JSON 解析失败、看门狗判死锁。
+_TRANSIENT_ERR_MARKERS = (
+    "Claude Code returned an error result",
+    "CLINotFoundError", "CLIConnectionError", "CLIJSONDecodeError",
+    "ProcessError", "stalled:",
+)
+
+
+def _is_transient_error(err: str | None) -> bool:
+    return bool(err) and any(m in err for m in _TRANSIENT_ERR_MARKERS)
+
+
+def _should_retry(result) -> bool:
+    """fields 为空 (没产出 kernel) 就重试, 但排除两类"重试也白搭"的:
+      - limit_hit: 限流 / max budget / max turns 上限 → 立即重试撞同一堵墙
+      - timeout:   已烧满 wall-clock 预算 (--with-device 时可达数小时) → 再来一遍只是双倍烧
+    其余 (瞬时崩溃 / 模型跑完就是没调 submit) 都重试。
+    """
+    if result.fields is not None:   # 已成功 submit
+        return False
+    if result.limit_hit:
+        return False
+    if (result.error or "").startswith("timeout after"):
+        return False
+    return True
+
+
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
                        force: bool = False,
                        with_progress: bool = False,
                        stall_timeout: float = 900.0,
-                       card: int = -1) -> dict:
+                       card: int = -1,
+                       sdk_retries: int = 1) -> dict:
     """生成单算子, 返回一条 result record (供汇总表用)。"""
     rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
@@ -188,21 +217,30 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
     start = time.time()
     # stall_timeout=0 表示关闭看门狗 (退化成只有 wall-clock timeout)
     effective_stall = stall_timeout if stall_timeout > 0 else float("inf")
-    result = await run_generation(
-        prompt=prompt,
-        op=op,
-        timeout=timeout,
-        cwd=str(REPO_ROOT),
-        extra_allowed_tools=extra_allowed,
-        enable_skills=enable_skills,
-        device_eval_callback=device_callback,
-        max_device_iters=max_device_iters,
-        stall_timeout=effective_stall,
-        card=card,
-    )
+    attempt = 0
+    while True:
+        result = await run_generation(
+            prompt=prompt,
+            op=op,
+            timeout=timeout,
+            cwd=str(REPO_ROOT),
+            extra_allowed_tools=extra_allowed,
+            enable_skills=enable_skills,
+            device_eval_callback=device_callback,
+            max_device_iters=max_device_iters,
+            stall_timeout=effective_stall,
+            card=card,
+        )
+        attempt += 1
+        append_metric(out_dir, result)  # 每次尝试都记一条 (崩溃那次的 cost 也算进去)
+        if _should_retry(result) and attempt <= sdk_retries:
+            reason = (f"瞬时崩溃 ({result.error})" if _is_transient_error(result.error)
+                      else "模型未调 submit")
+            print(f"  {_GLYPH['WARN']} [{_tag(card, op)}] {reason}; "
+                  f"重试 {attempt}/{sdk_retries} ...")
+            continue
+        break
     elapsed = time.time() - start
-
-    append_metric(out_dir, result)
 
     rec.update(elapsed=elapsed, turns=result.num_turns,
                cost=result.cost_usd, tries=result.try_count)
@@ -277,7 +315,8 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               force=args.force,
                               with_progress=progress_on,
                               stall_timeout=args.stall_timeout,
-                              card=card)
+                              card=card,
+                              sdk_retries=args.sdk_retries)
 
 
 async def _run_all(args: argparse.Namespace) -> None:
@@ -389,6 +428,11 @@ def main() -> None:
                              "metric.error='stalled: ...'. 0 = 关闭看门狗. "
                              "必须 > --device-eval-timeout, 否则 try_kernel 阻塞等 eval "
                              "期间无 stream 消息会被误判成死锁 (开性能后 eval 更慢, 尤其要留够)")
+    parser.add_argument("--sdk-retries", type=int, default=1,
+                        help="单算子没产出 kernel (fields 为空) 时自动重试次数, 默认 1. "
+                             "覆盖: 瞬时崩溃 (CLI EMFILE/连接断/桥死锁) + 模型跑完没调 submit. "
+                             "不重试: timeout (已烧满预算) / limit_hit (限流·预算·turns 上限). "
+                             "0 = 关闭重试")
 
     args = parser.parse_args()
 
