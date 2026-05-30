@@ -11,8 +11,8 @@
 - **路径**: `{{progress_path}}` (绝对路径, 不要改名, 不要换目录)
 - **首次写入**: 用 `Write` 工具创建文件, 内容必须包含文件头 (见下方模板) 和 try #1 的 entry
 - **后续追加**: 每次新 entry 用 `Edit` 工具追加到文件末尾 (`old_string` 取上一个 entry 末尾的几行做锚点, `new_string` 在末尾加新 entry)
-- **触发时机**: 你每次调用 `try_kernel` 拿到反馈后, **立即**追加一条对应的 `## try #N` entry, N 与 try_kernel 调用次数对应。若没有 `try_kernel` (单轮 wiki 模式), 则在 `submit_kernel_4string` 之前写一条 `## try #1` 总结性 entry
-- **收尾**: `submit_kernel_4string` 之后 (或最终放弃前), **必须**用 `Edit` 把文件头的 `状态:` 字段从初始的 `进行中` 改成最终态 (`PASS` / `FAIL` / `未提交` / `异常终止`)
+- **触发时机**: 你每次调用 `try_kernel` 拿到反馈后, **立即**追加一条对应的 `## try #N` entry, N 与 try_kernel 调用次数对应。若没有 `try_kernel` (单轮 wiki 模式), 则在 `submit_kernel` 之前写一条 `## try #1` 总结性 entry
+- **收尾**: `submit_kernel` 之后 (或最终放弃前), **必须**用 `Edit` 把文件头的 `状态:` 字段从初始的 `进行中` 改成最终态 (`PASS` / `FAIL` / `未提交` / `异常终止`)
 
 ### 文件模板
 
@@ -105,7 +105,7 @@
 
 ### 兜底约束
 
-- 文件**不是评分对象** (不影响 `submit_kernel_4string` 的算子成绩), 但对 wiki 改进至关重要, 请认真对待
+- 文件**不是评分对象** (不影响 `submit_kernel` 的算子成绩), 但对 wiki 改进至关重要, 请认真对待
 - 如果你写了但内容是空模板没填, 等同于没写
 
 ---

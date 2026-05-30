@@ -1,6 +1,12 @@
-"""Adapter: claude-agent-sdk in-process MCP submit_kernel_4string tool.
+"""Adapter: claude-agent-sdk in-process MCP submit/try_kernel tools.
 
-输出契约: 模型必须经 MCP 工具 `submit_kernel_4string` 一次性提交 4 字段;
+支持两套评测集 (cann-bench / MKB), 通过 BenchSDKSpec 参数化工具名 + 字段集 + 工具说明:
+- cann-bench: 4 字段 + submit_kernel_4string
+- MKB:        6 字段 + submit_kernel
+
+两套都走同一个 cann-eval-web 远端上板后端, 反馈是统一的 EvalVerdict (verdict /
+case_pass / case_total / summary), 所以反馈格式化逻辑两套共用 (_format_verdict_text)。
+
 fields=None 表示未成功提交 (超时 / 限流 / 走神).
 """
 from __future__ import annotations
@@ -26,14 +32,6 @@ from claude_agent_sdk import (
     query,
     tool,
 )
-
-
-EXPECTED_FIELDS = ("kernel_src", "launch_h_src", "plugin_src", "cmake_src")
-SUBMIT_TOOL_QUALIFIED = "mcp__kernel__submit_kernel_4string"
-TRY_TOOL_QUALIFIED = "mcp__kernel__try_kernel"
-
-# directive 文本在 prompts/fixed/directives/{mcp_submit_tool,device_loop}.md;
-# assembler 注入到 prompt 末尾.
 
 
 @dataclass
@@ -63,9 +61,74 @@ def _is_limit_signal(msg: Any) -> bool:
     return False
 
 
+# ===========================================================================
+# BenchSDKSpec —— 两套评测集 (cann-bench / MKB) 的 SDK 工具配置
+# ===========================================================================
+# 仅封装真正不同的: 字段集 / submit 工具名 / 工具说明文案。
+# 反馈格式化 (try_kernel 文本/打屏/归档) 共用, 因为两套都走同一个 cann-eval-web
+# 后端返回 EvalVerdict, 没有形态差异。
+
+@dataclass(frozen=True)
+class BenchSDKSpec:
+    name: str                            # "cann_bench" / "mkb"
+    fields: tuple[str, ...]              # submit/try_kernel 接受的字段集 (顺序即 render 顺序)
+    submit_tool_name: str                # "submit_kernel_4string" / "submit_kernel"
+    submit_tool_help: str                # SDK 暴露给模型的 submit 工具说明
+    try_tool_help_template: str          # try_kernel 工具说明 (含 {max_iters} 占位)
+
+    @property
+    def submit_qualified(self) -> str:
+        return f"mcp__kernel__{self.submit_tool_name}"
+
+    @property
+    def try_qualified(self) -> str:
+        return "mcp__kernel__try_kernel"
+
+
+CANN_BENCH_SDK_SPEC = BenchSDKSpec(
+    name="cann_bench",
+    fields=("kernel_src", "launch_h_src", "plugin_src", "cmake_src"),
+    submit_tool_name="submit_kernel_4string",
+    submit_tool_help=("Submit the 4 cann-bench direct-launch source files for this operator. "
+                      "Call exactly once with all 4 fields filled in."),
+    try_tool_help_template=(
+        "Try the 4-string kernel on real NPU via cann-eval-web "
+        "(compile + correctness + perf, ~1-3min/call). "
+        "Returns verdict / case_pass / case_total / summary. "
+        "Max {max_iters} calls. Iterate, then submit_kernel_4string."
+    ),
+)
+
+
+MKB_SDK_SPEC = BenchSDKSpec(
+    name="mkb",
+    fields=("project_json_src", "host_tiling_src", "host_operator_src",
+            "kernel_src", "python_bind_src", "model_src"),
+    submit_tool_name="submit_kernel",
+    submit_tool_help=("Submit the 6 AscendC registration source files for this operator. "
+                      "Call exactly once with all 6 fields filled in."),
+    try_tool_help_template=(
+        "Try the 6-string MKB kernel on real NPU via cann-eval-web "
+        "(compile + correctness + perf, ~1-3min/call). "
+        "Returns verdict / case_pass / case_total / summary. "
+        "Max {max_iters} calls. Iterate, then submit_kernel."
+    ),
+)
+
+
+# ---- 向后兼容的模块级别名 (旧代码可继续 import 这些常量) ----
+EXPECTED_FIELDS = CANN_BENCH_SDK_SPEC.fields
+SUBMIT_TOOL_QUALIFIED = CANN_BENCH_SDK_SPEC.submit_qualified
+TRY_TOOL_QUALIFIED = CANN_BENCH_SDK_SPEC.try_qualified
+
+# directive 文本在 prompts/fixed/<bench>/directives/{mcp_submit_tool,device_loop}.md;
+# assembler 注入到 prompt 末尾.
+
+
 def _make_kernel_server(
     capture: dict[str, Any],
     *,
+    spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC,
     op: str = "",
     card: int = -1,
     out_dir: str | None = None,
@@ -74,25 +137,24 @@ def _make_kernel_server(
     max_device_iters: int = 0,
 ):
     """Build the in-process MCP server. 当 device_eval_callback 提供时多注册一个
-    try_kernel 工具, 同时给 submit_kernel_4string 加 "必须先 try 一次" 硬门槛.
+    try_kernel 工具, 同时给 submit 工具加 "必须先 try 一次" 硬门槛.
 
+    spec 决定字段集 / 工具名 / 工具说明 (cann-bench 4-string 或 MKB 6 块注册)。
     op/card 仅用于打屏标签 (并发跑多算子时, 上板日志要能看出是哪个算子/哪张卡)。
     out_dir + save_tries: 每次上板 (try_kernel) 把那一版 kernel 存成
     <op>.try<N>.txt, 留住每次迭代的源码 (最终 submit 的仍是 <op>.txt)。
     """
-    schema = {name: str for name in EXPECTED_FIELDS}
+    schema = {name: str for name in spec.fields}
     # 并发下日志交错, 每行带 `[cN 算子]` 前缀才对得上 (与 cpk-gen 主打屏一致)
     _lbl = (f"c{card} {op}" if card is not None and card >= 0 else op) or "?"
 
-    @tool(
-        "submit_kernel_4string",
-        "Submit the 4 cann-bench direct-launch source files for this operator. "
-        "Call exactly once with all 4 fields filled in." +
-        (f" NOTE: --with-device 已开启, submit 之前必须先至少调用一次 try_kernel."
-         if device_eval_callback is not None else ""),
-        schema,
+    submit_desc = spec.submit_tool_help + (
+        f" NOTE: --with-device 已开启, submit 之前必须先至少调用一次 try_kernel."
+        if device_eval_callback is not None else ""
     )
-    async def submit_kernel_4string(args: dict[str, Any]) -> dict[str, Any]:
+
+    @tool(spec.submit_tool_name, submit_desc, schema)
+    async def submit_kernel(args: dict[str, Any]) -> dict[str, Any]:
         # device 模式硬门槛: 一次 try_kernel 都没调过就 submit → 拒绝
         if device_eval_callback is not None and capture.get("try_count", 0) == 0:
             return {
@@ -103,20 +165,15 @@ def _make_kernel_server(
                 }],
                 "isError": True,
             }
-        capture["fields"] = {k: args[k] for k in EXPECTED_FIELDS}
+        capture["fields"] = {k: args[k] for k in spec.fields}
         return {"content": [{"type": "text", "text": "ok"}]}
 
-    tools = [submit_kernel_4string]
+    tools = [submit_kernel]
 
     if device_eval_callback is not None:
-        @tool(
-            "try_kernel",
-            f"Try the 4-string kernel on real NPU via cann-eval-web "
-            f"(compile + correctness + perf, ~1-3min/call). "
-            f"Returns verdict / case_pass / case_total / summary. "
-            f"Max {max_device_iters} calls. Iterate, then submit_kernel_4string.",
-            schema,
-        )
+        try_help = spec.try_tool_help_template.format(max_iters=max_device_iters)
+
+        @tool("try_kernel", try_help, schema)
         async def try_kernel(args: dict[str, Any]) -> dict[str, Any]:
             tc = capture.get("try_count", 0)
             if tc >= max_device_iters:
@@ -124,27 +181,29 @@ def _make_kernel_server(
                 return {
                     "content": [{"type": "text", "text":
                         f"try_kernel 调用次数已达上限 ({max_device_iters}). "
-                        f"请立即调 submit_kernel_4string 提交当前最佳版本."
+                        f"请立即调 {spec.submit_tool_name} 提交当前最佳版本."
                     }],
                     "isError": True,
                 }
             attempt = tc + 1
             capture["try_count"] = attempt
-            fields = {k: args[k] for k in EXPECTED_FIELDS}
+            fields = {k: args[k] for k in spec.fields}
             # 存下这次上板的 kernel 源码 (<op>.try<N>.txt), 失败/崩溃也留得住
             if save_tries and out_dir:
                 try:
                     (Path(out_dir) / f"{op}.try{attempt}.txt").write_text(
-                        render_kernel_text(fields), encoding="utf-8")
+                        render_kernel_text(fields, spec=spec), encoding="utf-8")
                 except Exception:  # noqa: BLE001
                     pass
-            print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...", flush=True)
+            print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] 上板中 (cann-eval-web)...",
+                  flush=True)
             try:
                 verdict = await device_eval_callback(fields, attempt)
             except Exception as e:  # noqa: BLE001
                 import traceback
                 tb = traceback.format_exc()
-                print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] FAIL (client error): {type(e).__name__}: {e}", flush=True)
+                print(f"  [{_lbl}] [TRY {attempt}/{max_device_iters}] FAIL (client error): "
+                      f"{type(e).__name__}: {e}", flush=True)
                 print(f"          traceback:\n{tb}", flush=True)
                 return {
                     "content": [{"type": "text", "text":
@@ -153,7 +212,7 @@ def _make_kernel_server(
                     }],
                     "isError": True,
                 }
-            # 落到 capture 里给主流程汇总
+            # 落到 capture 里给主流程汇总 (两套 spec 都走 EvalVerdict, 共用提取逻辑)
             capture.setdefault("try_verdicts", []).append({
                 "attempt": attempt,
                 "verdict": getattr(verdict, "verdict", "unknown"),
@@ -188,7 +247,7 @@ def _make_kernel_server(
 
 
 def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) -> str:
-    """模型可读的 try_kernel 反馈文案."""
+    """模型可读的 try_kernel 反馈文案 (两套 spec 共用 — 都是 cann-eval-web EvalVerdict)。"""
     if getattr(verdict, "error", None):
         return (f"try_kernel attempt {attempt}/{max_iters}: client error: {verdict.error}. "
                 f"剩余 {remaining} 次, 修后再 try, 或直接 submit.")
@@ -213,6 +272,7 @@ async def run_generation(
     op: str,
     *,
     timeout: float,
+    spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC,
     cwd: str | None = None,
     extra_allowed_tools: list[str] | None = None,
     enable_skills: bool = False,
@@ -225,6 +285,7 @@ async def run_generation(
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
+    spec: BenchSDKSpec 决定走 cann-bench 4-string 或 MKB 6 块注册的工具/字段。默认 cann-bench。
     enable_skills=True 时让 SDK 从 `<cwd>/.claude/skills/` 发现并加载 skill.
     device_eval_callback 非 None 时多注册 try_kernel 工具 + submit 硬门槛.
     stall_timeout: 单条 SDK stream 消息间最大允许间隔, 默认 900s. 超时视为死锁
@@ -233,14 +294,15 @@ async def run_generation(
     """
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
+                                 spec=spec,
                                  op=op, card=card,
                                  out_dir=out_dir, save_tries=save_tries,
                                  device_eval_callback=device_eval_callback,
                                  max_device_iters=max_device_iters)
 
-    allowed_tools = [SUBMIT_TOOL_QUALIFIED]
+    allowed_tools = [spec.submit_qualified]
     if device_eval_callback is not None:
-        allowed_tools.append(TRY_TOOL_QUALIFIED)
+        allowed_tools.append(spec.try_qualified)
     if extra_allowed_tools:
         allowed_tools = allowed_tools + list(extra_allowed_tools)
 
@@ -316,10 +378,11 @@ async def run_generation(
     return result
 
 
-def render_kernel_text(fields: dict[str, str]) -> str:
-    """4 字段渲染成 `<name> = '''...'''` 形式的 .txt."""
+def render_kernel_text(fields: dict[str, str], *,
+                       spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> str:
+    """spec.fields 渲染成 `<name> = '''...'''` 形式的 .txt (cann-eval-web 提交体)。"""
     parts: list[str] = []
-    for name in EXPECTED_FIELDS:
+    for name in spec.fields:
         body = fields[name]
         if "'''" not in body:
             quote = "'''"

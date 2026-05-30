@@ -12,10 +12,14 @@ from pathlib import Path
 
 from cann_prompt_kit import REPO_ROOT, DEFAULT_EXAMPLE
 from cann_prompt_kit.adapters.claude_sdk import (
+    BenchSDKSpec,
+    CANN_BENCH_SDK_SPEC,
+    MKB_SDK_SPEC,
     append_metric,
     render_kernel_text,
     run_generation,
 )
+from cann_prompt_kit.prompt.op_spec import resolve_eval_set
 from cann_prompt_kit.eval_client import EvalVerdict, submit_and_wait
 from cann_prompt_kit.prompt import build_prompt, list_examples
 from cann_prompt_kit.wiki import wiki_prompt_parts
@@ -32,7 +36,11 @@ _SANITY_PATTERNS = [
 _ACLNN_RE = re.compile(r"\baclnn[A-Z][A-Za-z0-9_]+\s*\(")
 
 
-def _sanity_check(text: str) -> list[str]:
+def _sanity_check(text: str, spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> list[str]:
+    # _SANITY_PATTERNS / aclnn 检查均针对 cann-bench 4-string 形态; MKB 6-block 注册模式
+    # 形态完全不同 (含 aclnn 是合法的 EXEC_NPU_CMD), 直接跳过。需要时可加 MKB 专属规则。
+    if spec.name != "cann_bench":
+        return []
     warns: list[str] = []
     for pat, msg in _SANITY_PATTERNS:
         if not re.search(pat, text):
@@ -137,11 +145,15 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
 
 
 def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
-                         poll_interval: float, eval_timeout: float):
-    """返回 (fields, attempt) → Awaitable[EvalVerdict] callback,
-    给 adapter 的 try_kernel 工具调."""
+                         poll_interval: float, eval_timeout: float,
+                         spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC):
+    """返回 (fields, attempt) → Awaitable[EvalVerdict] callback, 给 adapter 的 try_kernel 工具调。
+
+    spec 决定 .txt 渲染 (cann-bench 4 字段 / MKB 6 字段); 两套都走同一个 cann-eval-web
+    后端 (cann-eval-web 同时支持 4-string 直调和 6-string 注册模式), 返回统一的 EvalVerdict。
+    """
     async def cb(fields: dict[str, str], attempt: int) -> EvalVerdict:
-        txt = render_kernel_text(fields)
+        txt = render_kernel_text(fields, spec=spec)
         return await submit_and_wait(
             eval_url, op, txt,
             alias=alias, device_id=device_id,
@@ -186,7 +198,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        stall_timeout: float = 900.0,
                        card: int = -1,
                        sdk_retries: int = 1,
-                       save_tries: bool = True) -> dict:
+                       save_tries: bool = True,
+                       spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> dict:
     """生成单算子, 返回一条 result record (供汇总表用)。"""
     rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
@@ -224,6 +237,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             prompt=prompt,
             op=op,
             timeout=timeout,
+            spec=spec,
             cwd=str(REPO_ROOT),
             extra_allowed_tools=extra_allowed,
             enable_skills=enable_skills,
@@ -262,9 +276,9 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             rec.update(status="WARN", note="未调 submit, stdout 空")
         return rec
 
-    rendered = render_kernel_text(result.fields)
+    rendered = render_kernel_text(result.fields, spec=spec)
     out_path.write_text(rendered, encoding="utf-8")
-    warns = _sanity_check(rendered)
+    warns = _sanity_check(rendered, spec=spec)
     for w in warns:
         print(f"  {_GLYPH['WARN']} [{_tag(card, op)}] {w}")
     if with_progress and not (out_dir / f"{op}.progress.md").exists():
@@ -290,7 +304,15 @@ def _resolve_cards(args: argparse.Namespace) -> list:
 
 async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                   progress_on: bool) -> dict:
-    """生成单个算子 (在指定卡 card 上做上板反馈 loop)。返回 result record。"""
+    """生成单个算子 (在指定卡 card 上做上板反馈 loop)。返回 result record。
+
+    按算子名解析评测集 (cann_bench / mkb), 选用对应 SDK spec (字段集 + 工具名)。
+    两套都走同一个 cann-eval-web 远端后端 (cann-eval-web 同时支持 4-string 直调和
+    6-string 注册模式提交), 反馈是统一的 EvalVerdict。
+    """
+    eval_set, _ = resolve_eval_set(op)
+    spec = MKB_SDK_SPEC if eval_set == "mkb" else CANN_BENCH_SDK_SPEC
+
     progress_path = str((out_dir / f"{op}.progress.md").resolve()) if progress_on else None
     prompt = assemble_full_prompt(
         op,
@@ -309,6 +331,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
         device_cb = make_device_callback(
             args.device_eval_url, op, args.alias, card,
             args.device_poll_interval, args.device_eval_timeout,
+            spec=spec,
         )
     return await generate_one(prompt, out_dir, op,
                               timeout=args.timeout,
@@ -320,7 +343,8 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               stall_timeout=args.stall_timeout,
                               card=card,
                               sdk_retries=args.sdk_retries,
-                              save_tries=args.save_tries)
+                              save_tries=args.save_tries,
+                              spec=spec)
 
 
 async def _run_all(args: argparse.Namespace) -> None:

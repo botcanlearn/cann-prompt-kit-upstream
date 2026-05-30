@@ -130,6 +130,118 @@ def test_mkb_task_has_shared_perf_and_hardware():
     assert "Ascend 910C" in p
 
 
+# ===========================================================================
+# SDK 工具/字段 — 两套 spec 隔离
+# ===========================================================================
+
+def test_sdk_specs_isolated():
+    """BenchSDKSpec: cann-bench (4 字段 + submit_kernel_4string) vs MKB (6 字段 + submit_kernel)。"""
+    from cann_prompt_kit.adapters.claude_sdk import (
+        BenchSDKSpec, CANN_BENCH_SDK_SPEC, MKB_SDK_SPEC,
+        EXPECTED_FIELDS, SUBMIT_TOOL_QUALIFIED,
+    )
+    assert isinstance(CANN_BENCH_SDK_SPEC, BenchSDKSpec)
+    assert isinstance(MKB_SDK_SPEC, BenchSDKSpec)
+    # cann-bench
+    assert CANN_BENCH_SDK_SPEC.fields == ("kernel_src", "launch_h_src", "plugin_src", "cmake_src")
+    assert CANN_BENCH_SDK_SPEC.submit_tool_name == "submit_kernel_4string"
+    assert CANN_BENCH_SDK_SPEC.submit_qualified == "mcp__kernel__submit_kernel_4string"
+    # MKB
+    assert MKB_SDK_SPEC.fields == ("project_json_src", "host_tiling_src", "host_operator_src",
+                                    "kernel_src", "python_bind_src", "model_src")
+    assert MKB_SDK_SPEC.submit_tool_name == "submit_kernel"
+    assert MKB_SDK_SPEC.submit_qualified == "mcp__kernel__submit_kernel"
+    # try_kernel 在两套里同名 (字段集不同, schema 不同)
+    assert CANN_BENCH_SDK_SPEC.try_qualified == "mcp__kernel__try_kernel" == MKB_SDK_SPEC.try_qualified
+    # 向后兼容别名指向 cann-bench
+    assert EXPECTED_FIELDS == CANN_BENCH_SDK_SPEC.fields
+    assert SUBMIT_TOOL_QUALIFIED == CANN_BENCH_SDK_SPEC.submit_qualified
+
+
+def test_sdk_render_kernel_text_both_specs():
+    """render_kernel_text 按 spec 决定字段顺序 / 数量。"""
+    from cann_prompt_kit.adapters.claude_sdk import (
+        render_kernel_text, CANN_BENCH_SDK_SPEC, MKB_SDK_SPEC,
+    )
+    cb_fields = {f: f"// {f}" for f in CANN_BENCH_SDK_SPEC.fields}
+    mkb_fields = {f: f"// {f}" for f in MKB_SDK_SPEC.fields}
+    cb_txt = render_kernel_text(cb_fields)                  # 默认 spec = cann_bench
+    mkb_txt = render_kernel_text(mkb_fields, spec=MKB_SDK_SPEC)
+    # cann-bench: 4 个赋值
+    assert cb_txt.count("= '''") == 4
+    assert "kernel_src = " in cb_txt
+    assert "project_json_src" not in cb_txt
+    # MKB: 6 个赋值
+    assert mkb_txt.count("= '''") == 6
+    assert "project_json_src = " in mkb_txt
+    assert "model_src = " in mkb_txt
+
+
+def test_mkb_directives_no_cann_bench_tool_leak():
+    """MKB device_loop / progress_log directive 不能再提 submit_kernel_4string 或 '4 个字段'。"""
+    from cann_prompt_kit.prompt.loader import load_md
+    for path in (
+        "fixed/multikernelbench/directives/device_loop",
+        "fixed/multikernelbench/directives/progress_log",
+        "fixed/multikernelbench/directives/mcp_submit_tool",
+    ):
+        body = load_md(path)
+        assert "submit_kernel_4string" not in body, f"{path} 残留了 submit_kernel_4string"
+    # device_loop 的字段列表必须是 MKB 6 字段, 不再是 cann-bench 的 4 字段
+    dl = load_md("fixed/multikernelbench/directives/device_loop")
+    assert "6 个字段" in dl
+    assert "project_json_src" in dl
+    assert "launch_h_src" not in dl
+
+
+def test_mkb_full_prompt_uses_mkb_tool_names():
+    """构出 MKB 全量 prompt (含 device + progress) 时, 通篇只有 submit_kernel, 没有 _4string。"""
+    p = build_prompt("matmul_with_transposed_b", directive="mcp_submit_tool",
+                     with_wiki=False, with_device=True, max_device_iters=5,
+                     with_progress=True, progress_path="/tmp/x.progress.md")
+    assert "submit_kernel_4string" not in p
+    assert "submit_kernel" in p   # MKB 的 6-字段提交工具名
+
+
+def test_make_device_callback_routes_spec_to_render():
+    """make_device_callback 按 spec 渲染 .txt: cann-bench 出 4 个赋值, MKB 出 6 个。
+
+    通过 monkeypatch submit_and_wait 截获 txt 而不真访问 cann-eval-web。
+    """
+    import asyncio
+    from cann_prompt_kit.cli import gen_claude as gc
+    from cann_prompt_kit.adapters.claude_sdk import CANN_BENCH_SDK_SPEC, MKB_SDK_SPEC
+
+    captured: dict[str, str] = {}
+
+    async def fake_submit(url, op, txt, **kw):
+        captured[op] = txt
+        # mimic EvalVerdict 最小返回 (callback 调用方不在本测试断言)
+        class _V: error=None; verdict="passed"; case_pass=1; case_total=1; score=None; job_id="j"; summary=""
+        return _V()
+
+    orig = gc.submit_and_wait
+    gc.submit_and_wait = fake_submit
+    try:
+        cb_cb = gc.make_device_callback("http://x", "sigmoid", "a", 0, 0.1, 60.0,
+                                        spec=CANN_BENCH_SDK_SPEC)
+        cb_mkb = gc.make_device_callback("http://x", "matmul_with_transposed_b", "a", 0, 0.1,
+                                          60.0, spec=MKB_SDK_SPEC)
+        cb_fields = {f: f"// {f}" for f in CANN_BENCH_SDK_SPEC.fields}
+        mkb_fields = {f: f"// {f}" for f in MKB_SDK_SPEC.fields}
+        asyncio.run(cb_cb(cb_fields, 1))
+        asyncio.run(cb_mkb(mkb_fields, 1))
+    finally:
+        gc.submit_and_wait = orig
+
+    assert captured["sigmoid"].count("= '''") == 4
+    assert "kernel_src = " in captured["sigmoid"]
+    assert "project_json_src" not in captured["sigmoid"]
+    assert captured["matmul_with_transposed_b"].count("= '''") == 6
+    assert "project_json_src = " in captured["matmul_with_transposed_b"]
+    assert "model_src = " in captured["matmul_with_transposed_b"]
+
+
 if __name__ == "__main__":
     import subprocess
     subprocess.check_call([sys.executable, "-m", "pytest", __file__, "-v"])
