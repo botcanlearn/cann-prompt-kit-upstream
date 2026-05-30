@@ -68,43 +68,141 @@ def _http_get(url: str, timeout: float = 30.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _case_sol_score(c: dict):
+    """单 case 的 SOL-Score (Speed-Of-Light), 与 cann-bench per_case_sol_score 同公式。
+
+    cann-bench 不把 SOL 写进 case dict (case 只存 baseline_perf_us / elapsed_us /
+    t_hw_us 三个锚点), 前端那张表的 "SOL x.xx" 也是现算的。这里复刻同一公式:
+        denom = (T_cand - T_HW) + (T_baseline - T_HW)
+        sol   = (T_baseline - T_HW) / denom
+    含 cann-bench 的 fallback: baseline 缺失时取 max(T_HW*3, 10)。
+    语义: 0.5≈与基线同速, 1.0≈打到理论硬件下界, >1.0 突破下界, →0 远慢于基线。
+    取不到锚点 / 分母≤0 返回 None。纯展示用, 不参与评分。
+    """
+    tb = c.get("baseline_perf_us")
+    tc = c.get("elapsed_us")
+    th = c.get("t_hw_us")
+    if not all(isinstance(x, (int, float)) for x in (tb, tc, th)):
+        return None
+    if tc <= 0 or th <= 0:
+        return None
+    if tb <= 0:
+        tb = max(th * 3.0, 10.0)  # 与 cann-bench _fallback_baseline_from_hw 一致
+    denom = (tc - th) + (tb - th)
+    if denom <= 0:
+        return None
+    return (tb - th) / denom
+
+
+def _format_passed_perf(op_result: dict, max_cases: int = 20) -> str:
+    """通过 (status==success) case 的性能摘要, 回给 agent 看。
+
+    背景: _format_verdict_text 只回总通过数 + 总 score, 失败 case 才回错误明细;
+    达标 case 的性能 (跑多快、离硬件下界多远) 模型完全看不到。但综合分里性能占一半
+    (wp=0.5), 模型想优化性能却没有性能反馈。这里把达标 case 的性能补回去。
+
+    每个 success case 带: elapsed_us 实测耗时, speedup 相对 baseline 加速比,
+    SOL-Score (现算, 见 _case_sol_score)。纯反馈增强, 不动 cann-bench 评分机制。
+    任何异常都吞掉返回 ""。
+    """
+    try:
+        raw = op_result.get("raw") or {}
+        if not isinstance(raw, dict):
+            return ""
+        cases = raw.get("cases") or []
+        passed = [c for c in cases
+                  if isinstance(c, dict) and c.get("status") == "success"]
+        if not passed:
+            return ""
+
+        def _num(c, k):
+            v = c.get(k)
+            return v if isinstance(v, (int, float)) else None
+
+        sol_of = {id(c): _case_sol_score(c) for c in passed}
+
+        lines: list[str] = []
+        sols = [s for s in sol_of.values() if s is not None]
+        if sols:
+            avg = sum(sols) / len(sols)
+            lines.append(
+                f"通过 case 性能 (SOL-Score: 0.5≈基线速度, 1.0≈理论硬件下界, >1 突破下界): "
+                f"均 {avg:.2f}, 最低 {min(sols):.2f}, 最高 {max(sols):.2f} "
+                f"(共 {len(passed)} 个通过 case)")
+
+        # 逐 case 列, 按 SOL 升序 (先列最慢/最该优化的); SOL 缺失的排最后。
+        def _sortkey(c):
+            s = sol_of[id(c)]
+            return s if s is not None else float("inf")
+
+        rows: list[str] = []
+        for c in sorted(passed, key=_sortkey)[:max_cases]:
+            seg = f"case[{c.get('case_id', '?')}]"
+            us = _num(c, "elapsed_us")
+            sp = _num(c, "speedup")
+            sol = sol_of[id(c)]
+            if us is not None:
+                seg += f" {us:.1f}µs"
+            if sp is not None:
+                seg += f" {sp:.2f}×"
+            if sol is not None:
+                seg += f" SOL {sol:.2f}"
+            rows.append(seg)
+        if len(passed) > max_cases:
+            rows.append(f"... (+{len(passed) - max_cases} more passed cases)")
+        if rows:
+            lines.append("; ".join(rows))
+        return "\n".join(lines)
+    except Exception as e:  # noqa: BLE001 - 性能摘要异常不该 break try_kernel
+        return f"(perf summary error: {type(e).__name__}: {e})"
+
+
 def _summarize_op_result(op_result: dict) -> str:
     """从 result.ops[0] 提取一句给模型看的关键摘要.
 
     cann-eval-web 给每个 op 已经聚合了 first_error / summary 字段, 优先用. 兜底
     扫 raw.cases 找第一个 status=='failed' 的 error_msg (cann_bench backend 形态).
     用 try/except 包整段, 任何异常都不该 break try_kernel 工具.
+
+    verdict / cases / score 已由 _format_verdict_text 单独展示, 这里给:
+      - 全过: 通过 case 的性能 (引导继续优化 perf, perf 占综合分一半)
+      - 失败/部分通过: 错误细节 + 已通过 case 的性能 (让模型知道哪些已达标、多快)
     """
-    # verdict / cases / score 已由 _format_verdict_text 单独展示, 这里只给错误细节,
-    # 避免在 agent 文案里重复。
     parts: list[str] = []
     try:
-        if op_result.get("verdict", "unknown") == "passed":
-            return ""
+        verdict = op_result.get("verdict", "unknown")
+        perf = _format_passed_perf(op_result)  # 达标 case 的性能, 两种情况都想让模型看到
 
-        # 优先用 eval-web 抓好的完整 error_context (所有 error 行 ±10 行); 没有再退回
-        # first_error / summary, 最后兜底扫 raw.cases。
+        if verdict == "passed":
+            # 全过: 没有错误细节, 回性能摘要 (旧行为返回空 -> 模型看不到性能)
+            return perf
+
+        # 失败/部分通过: 先错误细节 (优先 eval-web 抓好的完整 error_context, 没有再退回
+        # first_error / summary, 最后兜底扫 raw.cases), 再附已通过 case 的性能。
         err_ctx = op_result.get("error_context")
         if err_ctx:
-            return "error_context:\n" + err_ctx
+            parts.append("error_context:\n" + err_ctx)
+        else:
+            first_err = op_result.get("first_error") or op_result.get("summary")
+            if first_err:
+                parts.append(f"first_error: {first_err}")
+            raw = op_result.get("raw") or {}
+            if isinstance(raw, dict):
+                cases = raw.get("cases") or []
+                if isinstance(cases, list):
+                    for c in cases:
+                        if isinstance(c, dict) and c.get("status") == "failed":
+                            emsg = c.get("error_msg") or c.get("error")
+                            if emsg:
+                                parts.append(f"case[{c.get('case_id', '?')}] error: {emsg}")
+                                break
+                # MKB backend 兜底
+                errs = raw.get("errors")
+                if errs:
+                    parts.append(f"errors: {errs}")
 
-        first_err = op_result.get("first_error") or op_result.get("summary")
-        if first_err:
-            parts.append(f"first_error: {first_err}")
-        raw = op_result.get("raw") or {}
-        if isinstance(raw, dict):
-            cases = raw.get("cases") or []
-            if isinstance(cases, list):
-                for c in cases:
-                    if isinstance(c, dict) and c.get("status") == "failed":
-                        emsg = c.get("error_msg") or c.get("error")
-                        if emsg:
-                            parts.append(f"case[{c.get('case_id', '?')}] error: {emsg}")
-                            break
-            # MKB backend 兜底
-            errs = raw.get("errors")
-            if errs:
-                parts.append(f"errors: {errs}")
+        if perf:
+            parts.append("passed_cases_perf:\n" + perf)
     except Exception as e:  # noqa: BLE001 - summary 异常不该 break try_kernel
         parts.append(f"(summary error: {type(e).__name__}: {e})")
     return " | ".join(parts) or "(no error detail)"
