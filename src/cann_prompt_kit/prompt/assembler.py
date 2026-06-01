@@ -40,9 +40,31 @@ def _render_4string_contract(spec: dict, directive: str) -> str:
     )
 
 
+def _render_2string_contract(spec: dict, directive: str) -> str:
+    """cann-bench 2-string 契约: 模型只交 kernel_src + plugin_src, launch_h/cmake 评测端自动生成。"""
+    # 4-string 的 directive (mcp_submit_tool) 自动映射到 2-string 版 (submit_kernel_2string)
+    dir2 = "mcp_submit_tool_2string" if directive == "mcp_submit_tool" else directive
+    return render_template(
+        load_md("fixed/cann_bench/contracts/2string_direct_launch"),
+        func_name=spec["func_name"],
+        FUNC_UPPER=spec["func_name"].upper(),
+        schema_str=spec["schema_str"],
+        dtype_suffix=", ".join(dtype_suffix(d) for d in spec["supported_dtypes"]) or "float, half",
+        SUBMIT_DIRECTIVE=load_md(f"fixed/cann_bench/directives/{dir2}").rstrip("\n"),
+    )
+
+
 def _render_one_shot(example: str = DEFAULT_EXAMPLE) -> str:
     return render_template(
         load_md("fixed/cann_bench/sections/one_shot"),
+        example_name=example,
+        **load_one_shot_example(example),
+    )
+
+
+def _render_one_shot_2string(example: str = DEFAULT_EXAMPLE) -> str:
+    return render_template(
+        load_md("fixed/cann_bench/sections/one_shot_2string"),
         example_name=example,
         **load_one_shot_example(example),
     )
@@ -152,6 +174,7 @@ def build_prompt(
     with_progress: bool = False,
     progress_path: str | None = None,
     example: str = DEFAULT_EXAMPLE,
+    two_string: bool = False,
 ) -> str:
     """Build the full prompt for one op.
 
@@ -219,15 +242,19 @@ def build_prompt(
         addon_parts.append(optional_block.rstrip("\n"))
     optional_final = ("# 附加任务\n\n" + "\n\n".join(addon_parts)) if addon_parts else ""
 
+    contract = (_render_2string_contract(spec, directive) if two_string
+                else _render_4string_contract(spec, directive))
+    one_shot = (_render_one_shot_2string(example) if two_string
+                else _render_one_shot(example))
     blocks = {
         "ALGORITHM_SPEC": _render_algorithm_spec(spec).rstrip("\n"),
-        "OUTPUT_CONTRACT": _render_4string_contract(spec, directive).rstrip("\n"),
+        "OUTPUT_CONTRACT": contract.rstrip("\n"),
         # WORKFLOW 非空时自带尾部空行, 让 main_assembly.md 里 `{{WORKFLOW}}# 红线` 贴合;
         # 为空时整章消失 (紧跟 # 红线).
         "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
         "ANTI_HACK_RULES": load_md("fixed/cann_bench/rules/anti_hack").rstrip("\n"),
         "COUNTER_EXAMPLES": load_md("fixed/cann_bench/rules/counter_examples").rstrip("\n"),
-        "ONE_SHOT": _render_one_shot(example).rstrip("\n"),
+        "ONE_SHOT": one_shot.rstrip("\n"),
         "OPTIONAL_BLOCKS": optional_final,
     }
     return render_template(

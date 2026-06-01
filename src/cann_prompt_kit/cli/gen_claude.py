@@ -14,6 +14,7 @@ from cann_prompt_kit import REPO_ROOT, DEFAULT_EXAMPLE
 from cann_prompt_kit.adapters.claude_sdk import (
     BenchSDKSpec,
     CANN_BENCH_SDK_SPEC,
+    CANN_BENCH_2STRING_SDK_SPEC,
     MKB_SDK_SPEC,
     append_metric,
     render_kernel_text,
@@ -121,7 +122,8 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          with_debug: bool = False, max_debug_iters: int = 0,
                          with_progress: bool = False,
                          progress_path: str | None = None,
-                         example: str = DEFAULT_EXAMPLE) -> str:
+                         example: str = DEFAULT_EXAMPLE,
+                         two_string: bool = False) -> str:
     """claude 路径的完整 prompt.
 
     结构 (知识库使用 / Device 测试注意事项 / wiki 复盘附加任务) 现由 build_prompt 按
@@ -146,6 +148,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         with_progress=with_progress,
         progress_path=progress_path,
         example=example,
+        two_string=two_string,
     )
 
 
@@ -332,7 +335,14 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
     6-string 注册模式提交), 反馈是统一的 EvalVerdict。
     """
     eval_set, _ = resolve_eval_set(op)
-    spec = MKB_SDK_SPEC if eval_set == "mkb" else CANN_BENCH_SDK_SPEC
+    # 2-string 只对 cann_bench 生效 (mkb 无此模式); 开关 --cann-bench-2string 控制。
+    two_string = (eval_set != "mkb" and getattr(args, "cann_bench_2string", False))
+    if eval_set == "mkb":
+        spec = MKB_SDK_SPEC
+    elif two_string:
+        spec = CANN_BENCH_2STRING_SDK_SPEC
+    else:
+        spec = CANN_BENCH_SDK_SPEC
 
     progress_path = str((out_dir / f"{op}.progress.md").resolve()) if progress_on else None
     prompt = assemble_full_prompt(
@@ -348,6 +358,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
         with_progress=progress_on,
         progress_path=progress_path,
         example=args.example,
+        two_string=two_string,
     )
     device_cb = None
     if args.with_device:
@@ -469,6 +480,9 @@ def main() -> None:
                         help="debug_kernel 上限次数 (--with-debug 时), 默认 3")
     parser.add_argument("--debug-eval-timeout", type=float, default=1800.0,
                         help="单次 debug_kernel 等待诊断完成超时秒, 默认 1800 (30 分钟)")
+    parser.add_argument("--cann-bench-2string", action="store_true",
+                        help="cann-bench 2-string 模式: 模型只交 kernel_src + plugin_src, "
+                             "launch_h/cmake 由评测端自动生成 (仅 cann_bench 算子生效, mkb 忽略)。默认关 (4-string)。")
     parser.add_argument("--device-eval-url",
                         default=os.environ.get("CANN_EVAL_URL", "http://localhost:8765"),
                         help="cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 http://localhost:8765")
@@ -561,6 +575,7 @@ def main() -> None:
     print(_row("Wiki", wiki))
     print(_row("Device", device))
     print(_row("Debug", f"ON · max_iters={args.debug_iterations}" if args.with_debug else "OFF"))
+    print(_row("2-string", "ON (cann_bench 只交 kernel+plugin)" if args.cann_bench_2string else "OFF (4-string)"))
     print(_row("Optional", optional))
     print(_BAR)
 

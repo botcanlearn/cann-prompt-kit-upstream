@@ -118,6 +118,22 @@ MKB_SDK_SPEC = BenchSDKSpec(
 )
 
 
+CANN_BENCH_2STRING_SDK_SPEC = BenchSDKSpec(
+    name="cann_bench_2s",
+    fields=("kernel_src", "plugin_src"),
+    submit_tool_name="submit_kernel_2string",
+    submit_tool_help=("Submit 2 cann-bench source files (kernel_src + plugin_src). "
+                      "launch_h_src and cmake_src are auto-generated remotely from your kernel + op name. "
+                      "Call exactly once with both fields filled in."),
+    try_tool_help_template=(
+        "Try the 2-string kernel on real NPU via cann-eval-web "
+        "(launch_h + cmake auto-generated, then compile + correctness + perf, ~1-3min/call). "
+        "Returns verdict / case_pass / case_total / summary. "
+        "Max {max_iters} calls. Iterate, then submit_kernel_2string."
+    ),
+)
+
+
 # ---- 向后兼容的模块级别名 (旧代码可继续 import 这些常量) ----
 EXPECTED_FIELDS = CANN_BENCH_SDK_SPEC.fields
 SUBMIT_TOOL_QUALIFIED = CANN_BENCH_SDK_SPEC.submit_qualified
