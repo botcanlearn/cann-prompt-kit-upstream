@@ -46,6 +46,8 @@ class KernelResult:
     raw_text: str = ""
     try_count: int = 0                                  # try_kernel 调用次数 (--with-device 时)
     try_verdicts: list[dict[str, Any]] = field(default_factory=list)  # 每次 try 的 verdict 摘要
+    debug_count: int = 0                                # debug_kernel 调用次数 (--with-debug 时)
+    debug_results: list[dict[str, Any]] = field(default_factory=list)  # 每次 debug 的结构化结果摘要
 
 
 _LIMIT_SUBTYPES = {"error_max_budget_usd", "error_max_turns", "error_rate_limit"}
@@ -121,6 +123,11 @@ EXPECTED_FIELDS = CANN_BENCH_SDK_SPEC.fields
 SUBMIT_TOOL_QUALIFIED = CANN_BENCH_SDK_SPEC.submit_qualified
 TRY_TOOL_QUALIFIED = CANN_BENCH_SDK_SPEC.try_qualified
 
+# debug_kernel 工具 (--with-debug): 与 submit/try 同一个 in-process MCP server。
+# 两套 spec (cann-bench/MKB) 共用 (debug 只看 job_id, 与字段集无关)。
+DEBUG_TOOL_QUALIFIED = "mcp__kernel__debug_kernel"
+DEBUG_MODES = ("plog", "coredump", "run", "memcheck")
+
 # directive 文本在 prompts/fixed/<bench>/directives/{mcp_submit_tool,device_loop}.md;
 # assembler 注入到 prompt 末尾.
 
@@ -135,9 +142,13 @@ def _make_kernel_server(
     save_tries: bool = True,
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
+    debug_eval_callback: Callable[[str, str, int], Awaitable[Any]] | None = None,
+    max_debug_iters: int = 0,
 ):
     """Build the in-process MCP server. 当 device_eval_callback 提供时多注册一个
     try_kernel 工具, 同时给 submit 工具加 "必须先 try 一次" 硬门槛.
+    当 debug_eval_callback 提供时 (--with-debug) 再多注册一个 debug_kernel 工具:
+    对最近一次 try_kernel 上板的源码做诊断 (旁路, 不计分)。
 
     spec 决定字段集 / 工具名 / 工具说明 (cann-bench 4-string 或 MKB 6 块注册)。
     op/card 仅用于打屏标签 (并发跑多算子时, 上板日志要能看出是哪个算子/哪张卡)。
@@ -243,7 +254,73 @@ def _make_kernel_server(
 
         tools.append(try_kernel)
 
+    if debug_eval_callback is not None:
+        @tool(
+            "debug_kernel",
+            f"After a failed try_kernel, run a REAL on-board debug on that LAST attempt to get "
+            f"structured root-cause. mode: plog (hang/timeout) | coredump (crash) | "
+            f"run (capture full stdout incl your AscendC::PRINTF/DumpTensor) | memcheck (memory, WIP). "
+            f"Max {max_debug_iters} calls. Returns verdict/summary/findings. Fix per findings, then try_kernel again.",
+            {"mode": str},
+        )
+        async def debug_kernel(args: dict[str, Any]) -> dict[str, Any]:
+            dc = capture.get("debug_count", 0)
+            if dc >= max_debug_iters:
+                return {"content": [{"type": "text", "text":
+                    f"debug_kernel 调用次数已达上限 ({max_debug_iters}). 请据已有反馈改 kernel 后 try_kernel/submit."}],
+                    "isError": True}
+            mode = (args.get("mode") or "").strip()
+            if mode not in DEBUG_MODES:
+                return {"content": [{"type": "text", "text":
+                    f"mode 必须是 {DEBUG_MODES} 之一, 收到 '{mode}'."}], "isError": True}
+            # debug 针对最近一次 try_kernel 上板的那一版 (取其 job_id)
+            tvs = capture.get("try_verdicts", [])
+            job_id = tvs[-1].get("job_id") if tvs else ""
+            if not job_id:
+                return {"content": [{"type": "text", "text":
+                    "还没有可调试的上板记录: 请先至少调用一次 try_kernel, 再 debug_kernel 诊断那一版."}],
+                    "isError": True}
+            attempt = dc + 1
+            capture["debug_count"] = attempt
+            print(f"  [{_lbl}] [DEBUG {attempt}/{max_debug_iters}] mode={mode} on job={job_id} ...", flush=True)
+            try:
+                dres = await debug_eval_callback(mode, job_id, attempt)
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                print(f"  [{_lbl}] [DEBUG {attempt}] FAIL (client error): {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
+                return {"content": [{"type": "text", "text":
+                    f"debug_kernel 调用 eval 服务失败: {type(e).__name__}: {e}."}], "isError": True}
+            capture.setdefault("debug_results", []).append({
+                "attempt": attempt, "mode": mode,
+                "debug_id": getattr(dres, "debug_id", ""),
+                "verdict": getattr(dres, "verdict", "unknown"),
+                "summary": getattr(dres, "summary", ""),
+                "error": getattr(dres, "error", None),
+            })
+            remaining = max_debug_iters - capture["debug_count"]
+            d_err = getattr(dres, "error", None)
+            if d_err:
+                print(f"  [{_lbl}] [DEBUG {attempt}/{max_debug_iters}] CLIENT-ERR: {d_err} (剩余 {remaining})", flush=True)
+            else:
+                print(f"  [{_lbl}] [DEBUG {attempt}/{max_debug_iters}] {getattr(dres,'verdict','?')} "
+                      f"(剩余 {remaining})", flush=True)
+            return {"content": [{"type": "text", "text": _format_debug_text(dres, attempt, max_debug_iters, remaining)}]}
+
+        tools.append(debug_kernel)
+
     return create_sdk_mcp_server(name="kernel", version="1.0.0", tools=tools)
+
+
+def _format_debug_text(dres, attempt: int, max_iters: int, remaining: int) -> str:
+    """模型可读的 debug_kernel 反馈文案。"""
+    if getattr(dres, "error", None):
+        return (f"debug_kernel attempt {attempt}/{max_iters}: client error: {dres.error}. "
+                f"剩余 {remaining} 次。")
+    return (
+        f"debug_kernel attempt {attempt}/{max_iters} (mode={getattr(dres,'mode','?')}): "
+        f"{getattr(dres,'summary','') or '(no detail)'}\n"
+        f"debug_id={getattr(dres,'debug_id','')}. 据上面 findings 改 kernel 后再 try_kernel。剩余 {remaining} 次。"
+    )
 
 
 def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) -> str:
@@ -278,6 +355,8 @@ async def run_generation(
     enable_skills: bool = False,
     device_eval_callback: Callable[[dict[str, str], int], Awaitable[Any]] | None = None,
     max_device_iters: int = 0,
+    debug_eval_callback: Callable[[str, str, int], Awaitable[Any]] | None = None,
+    max_debug_iters: int = 0,
     stall_timeout: float = 900.0,
     card: int = -1,
     out_dir: str | None = None,
@@ -298,11 +377,15 @@ async def run_generation(
                                  op=op, card=card,
                                  out_dir=out_dir, save_tries=save_tries,
                                  device_eval_callback=device_eval_callback,
-                                 max_device_iters=max_device_iters)
+                                 max_device_iters=max_device_iters,
+                                 debug_eval_callback=debug_eval_callback,
+                                 max_debug_iters=max_debug_iters)
 
     allowed_tools = [spec.submit_qualified]
     if device_eval_callback is not None:
         allowed_tools.append(spec.try_qualified)
+    if debug_eval_callback is not None:
+        allowed_tools.append(DEBUG_TOOL_QUALIFIED)
     if extra_allowed_tools:
         allowed_tools = allowed_tools + list(extra_allowed_tools)
 
@@ -375,6 +458,8 @@ async def run_generation(
         result.fields = capture["fields"]
     result.try_count = capture.get("try_count", 0)
     result.try_verdicts = capture.get("try_verdicts", [])
+    result.debug_count = capture.get("debug_count", 0)
+    result.debug_results = capture.get("debug_results", [])
     return result
 
 
@@ -406,6 +491,8 @@ def append_metric(out_dir: str | Path, result: KernelResult) -> None:
         "fields_present": result.fields is not None,
         "try_count": result.try_count,
         "try_verdicts": result.try_verdicts,
+        "debug_count": result.debug_count,
+        "debug_results": result.debug_results,
     }
     path = Path(out_dir) / "metrics.jsonl"
     with path.open("a", encoding="utf-8") as f:

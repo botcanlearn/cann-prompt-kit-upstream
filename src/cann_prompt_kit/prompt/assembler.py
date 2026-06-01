@@ -80,6 +80,8 @@ def build_workflow_chapter(
     wiki_mode: str = "skill",
     with_device: bool,
     max_device_iters: int = 0,
+    with_debug: bool = False,
+    max_debug_iters: int = 0,
     fixed_prefix: str = "fixed/cann_bench",
 ) -> str:
     """组装 `# WORKFLOW 工作流` 章节. 仅当 with_wiki 或 with_device 时非空.
@@ -90,7 +92,7 @@ def build_workflow_chapter(
         ## 知识库使用的注意事项        (with_wiki 时, 合并 wiki preamble + suffix)
         ## Device测试代码的注意事项      (with_device 时, device_loop 段)
     """
-    if not (with_wiki or with_device):
+    if not (with_wiki or with_device or with_debug):
         return ""
 
     if with_device and with_wiki:
@@ -120,6 +122,18 @@ def build_workflow_chapter(
         ).strip()
         parts += ["", "## Device测试代码的注意事项", "", device_md]
 
+    if with_debug:
+        # debug_loop directive 目前只有 cann_bench 版 (Phase 1 仅 cann_bench 支持上板 debug);
+        # mkb prefix 没这文件就跳过, 不报错。
+        try:
+            debug_md = render_template(
+                load_md(f"{fixed_prefix}/directives/debug_loop"),
+                max_iters=str(max_debug_iters),
+            ).strip()
+            parts += ["", "## Debug 调试的注意事项", "", debug_md]
+        except (FileNotFoundError, OSError):
+            pass
+
     return "\n".join(parts)
 
 
@@ -133,6 +147,8 @@ def build_prompt(
     wiki_mode: str = "skill",
     with_device: bool = False,
     max_device_iters: int = 0,
+    with_debug: bool = False,
+    max_debug_iters: int = 0,
     with_progress: bool = False,
     progress_path: str | None = None,
     example: str = DEFAULT_EXAMPLE,
@@ -168,6 +184,8 @@ def build_prompt(
             wiki_mode=wiki_mode,
             with_device=with_device,
             max_device_iters=max_device_iters,
+            with_debug=with_debug,
+            max_debug_iters=max_debug_iters,
             with_progress=with_progress,
             progress_path=progress_path,
         )
@@ -187,6 +205,8 @@ def build_prompt(
         wiki_mode=wiki_mode,
         with_device=with_device,
         max_device_iters=max_device_iters,
+        with_debug=with_debug,
+        max_debug_iters=max_debug_iters,
     )
 
     # # 附加任务 = wiki 复盘 (progress_log) + 用户自定义 optional 块; 任一非空才出现.
@@ -265,6 +285,8 @@ def _build_prompt_mkb(
     wiki_mode: str = "skill",
     with_device: bool = False,
     max_device_iters: int = 0,
+    with_debug: bool = False,
+    max_debug_iters: int = 0,
     with_progress: bool = False,
     progress_path: str | None = None,
 ) -> str:
@@ -293,6 +315,8 @@ def _build_prompt_mkb(
         wiki_mode=wiki_mode,
         with_device=with_device,
         max_device_iters=max_device_iters,
+        with_debug=with_debug,
+        max_debug_iters=max_debug_iters,
         fixed_prefix=fixed_prefix,
     )
 

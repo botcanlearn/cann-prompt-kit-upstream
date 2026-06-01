@@ -20,7 +20,9 @@ from cann_prompt_kit.adapters.claude_sdk import (
     run_generation,
 )
 from cann_prompt_kit.prompt.op_spec import resolve_eval_set
-from cann_prompt_kit.eval_client import EvalVerdict, submit_and_wait
+from cann_prompt_kit.eval_client import (
+    DebugResult, EvalVerdict, debug_and_wait, submit_and_wait,
+)
 from cann_prompt_kit.prompt import build_prompt, list_examples
 from cann_prompt_kit.wiki import wiki_prompt_parts
 
@@ -116,6 +118,7 @@ def _print_run_summary(run: int, out_dir: Path, recs: list, wall: float) -> None
 def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          include_optional: bool, extra_prompts: list[str],
                          with_device: bool, max_device_iters: int,
+                         with_debug: bool = False, max_debug_iters: int = 0,
                          with_progress: bool = False,
                          progress_path: str | None = None,
                          example: str = DEFAULT_EXAMPLE) -> str:
@@ -138,6 +141,8 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         wiki_mode=wiki_mode,
         with_device=with_device,
         max_device_iters=max_device_iters,
+        with_debug=with_debug,
+        max_debug_iters=max_debug_iters,
         with_progress=with_progress,
         progress_path=progress_path,
         example=example,
@@ -158,6 +163,19 @@ def make_device_callback(eval_url: str, op: str, alias: str, device_id: int,
             eval_url, op, txt,
             alias=alias, device_id=device_id,
             poll_interval=poll_interval, timeout=eval_timeout,
+        )
+    return cb
+
+
+def make_debug_callback(eval_url: str, op: str, device_id: int,
+                        poll_interval: float, debug_timeout: float):
+    """返回 (mode, job_id, attempt) → Awaitable[DebugResult] callback,
+    给 adapter 的 debug_kernel 工具调。复用 job_id 已评测的源码做上板诊断 (旁路)。"""
+    async def cb(mode: str, job_id: str, attempt: int) -> DebugResult:
+        return await debug_and_wait(
+            eval_url, op,
+            mode=mode, job_id=job_id, device_id=device_id,
+            poll_interval=poll_interval, timeout=debug_timeout,
         )
     return cb
 
@@ -193,6 +211,7 @@ def _should_retry(result) -> bool:
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
+                       debug_callback=None, max_debug_iters: int = 0,
                        force: bool = False,
                        with_progress: bool = False,
                        stall_timeout: float = 900.0,
@@ -243,6 +262,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             enable_skills=enable_skills,
             device_eval_callback=device_callback,
             max_device_iters=max_device_iters,
+            debug_eval_callback=debug_callback,
+            max_debug_iters=max_debug_iters,
             stall_timeout=effective_stall,
             card=card,
             out_dir=str(out_dir),
@@ -322,6 +343,8 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
         extra_prompts=args.extra_prompt or [],
         with_device=args.with_device,
         max_device_iters=args.device_iterations,
+        with_debug=args.with_debug,
+        max_debug_iters=args.debug_iterations,
         with_progress=progress_on,
         progress_path=progress_path,
         example=args.example,
@@ -333,11 +356,19 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
             args.device_poll_interval, args.device_eval_timeout,
             spec=spec,
         )
+    debug_cb = None
+    if args.with_debug:
+        debug_cb = make_debug_callback(
+            args.device_eval_url, op, card,
+            args.device_poll_interval, args.debug_eval_timeout,
+        )
     return await generate_one(prompt, out_dir, op,
                               timeout=args.timeout,
                               with_wiki=args.with_wiki, wiki_mode=args.wiki_mode,
                               device_callback=device_cb,
                               max_device_iters=args.device_iterations,
+                              debug_callback=debug_cb,
+                              max_debug_iters=args.debug_iterations,
                               force=args.force,
                               with_progress=progress_on,
                               stall_timeout=args.stall_timeout,
@@ -431,6 +462,13 @@ def main() -> None:
                         help="启用上板反馈 loop (经 cann-eval-web 跑 try_kernel)")
     parser.add_argument("--device-iterations", type=int, default=5,
                         help="try_kernel 上限次数, 默认 5")
+    parser.add_argument("--with-debug", action="store_true",
+                        help="启用上板 debug 工具 (debug_kernel: 对最近一次 try_kernel 的源码做 "
+                             "plog/coredump/run 诊断, 旁路不计分)。**必须同时开 --with-device**。默认关。")
+    parser.add_argument("--debug-iterations", type=int, default=3,
+                        help="debug_kernel 上限次数 (--with-debug 时), 默认 3")
+    parser.add_argument("--debug-eval-timeout", type=float, default=1800.0,
+                        help="单次 debug_kernel 等待诊断完成超时秒, 默认 1800 (30 分钟)")
     parser.add_argument("--device-eval-url",
                         default=os.environ.get("CANN_EVAL_URL", "http://localhost:8765"),
                         help="cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 http://localhost:8765")
@@ -472,6 +510,10 @@ def main() -> None:
     if args.example not in avail_examples:
         parser.error(f"--example '{args.example}' 不存在; 可用 example: {avail_examples or '(空)'}")
 
+    # debug 只在上板循环里有意义: --with-debug 必须搭 --with-device
+    if args.with_debug and not args.with_device:
+        parser.error("--with-debug 必须同时开 --with-device (debug 针对 try_kernel 的上板版本诊断)")
+
     # --alias fallback 到 --model-name (大多数情况两者就该同名, 避免传两个)
     if args.with_device and not args.alias:
         args.alias = args.model_name
@@ -482,6 +524,8 @@ def main() -> None:
     # "只增不减": 如果用户传的 --timeout 已经更大就保留, 估算大才调高.
     if args.with_device:
         estimated = 300 + args.device_iterations * (int(args.device_eval_timeout) + 60)
+        if args.with_debug:
+            estimated += args.debug_iterations * (int(args.debug_eval_timeout) + 60)
         if estimated > args.timeout:
             print(f"[INFO] --timeout {args.timeout}s < 自适应估算 {estimated}s "
                   f"({args.device_iterations} 次 try * {int(args.device_eval_timeout) + 60}s "
@@ -516,6 +560,7 @@ def main() -> None:
     print(_row("Timeout", f"{args.timeout}s  (stall watchdog {stall})"))
     print(_row("Wiki", wiki))
     print(_row("Device", device))
+    print(_row("Debug", f"ON · max_iters={args.debug_iterations}" if args.with_debug else "OFF"))
     print(_row("Optional", optional))
     print(_BAR)
 

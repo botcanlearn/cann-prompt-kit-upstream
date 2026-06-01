@@ -288,3 +288,116 @@ async def submit_and_wait(
         alias=alias, device_id=device_id,
         poll_interval=poll_interval, timeout=timeout,
     )
+
+
+# ---------------- debug (旁路诊断, 复用已评测 job 的源码) ---------------- #
+
+@dataclass
+class DebugResult:
+    debug_id: str
+    op: str
+    mode: str
+    verdict: str = "unknown"          # hang / crash / memory_error / clean / inconclusive
+    summary: str = ""
+    findings: list = field(default_factory=list)
+    raw_log_url: str = ""
+    error: str | None = None          # client side error (网络 / 解析)
+
+
+def _summarize_debug_result(result: dict) -> str:
+    """把 debug_result.json 压成一句给模型看的病因摘要 (含 findings hint)。"""
+    parts: list[str] = []
+    try:
+        verdict = result.get("verdict", "unknown")
+        summary = result.get("summary", "")
+        parts.append(f"verdict={verdict}" + (f": {summary}" if summary else ""))
+        for f in (result.get("findings") or [])[:5]:
+            if not isinstance(f, dict):
+                continue
+            seg = f"- [{f.get('type', '?')}] {f.get('hint', '')}".rstrip()
+            ev = f.get("evidence")
+            if ev:
+                first = ev[0] if isinstance(ev, list) and ev else str(ev)
+                seg += f"  (e.g. {str(first)[:120]})"
+            parts.append(seg)
+    except Exception as e:  # noqa: BLE001 — 摘要异常不该 break debug_kernel
+        parts.append(f"(debug summary error: {type(e).__name__}: {e})")
+    return "\n".join(parts) or "(no debug detail)"
+
+
+def debug_and_wait_sync(
+    base_url: str,
+    op: str,
+    *,
+    mode: str,
+    job_id: str,
+    device_id: int,
+    poll_interval: float = 5.0,
+    timeout: float = 1800.0,
+) -> DebugResult:
+    """对 job_id 已评测的源码触发 mode 调试, 轮询到完成。给 async wrapper 用。"""
+    base = base_url.rstrip("/")
+    try:
+        resp = _http_post_multipart(
+            f"{base}/api/v1/debug",
+            fields={"mode": mode, "device_id": str(device_id), "job_id": job_id},
+            files={},
+        )
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+        return DebugResult(debug_id="", op=op, mode=mode,
+                           error=f"debug submit failed: {type(e).__name__}: {e}")
+
+    debug_id = resp.get("debug_id", "")
+    if not debug_id:
+        return DebugResult(debug_id="", op=op, mode=mode,
+                           error=f"debug submit returned no debug_id: {resp}")
+
+    deadline = time.time() + timeout
+    while True:
+        try:
+            status = _http_get(f"{base}/api/v1/debug/{debug_id}")
+        except (urllib.error.URLError, OSError) as e:
+            return DebugResult(debug_id=debug_id, op=op, mode=mode,
+                               error=f"debug poll failed: {type(e).__name__}: {e}")
+        if status.get("status") in ("done", "failed"):
+            break
+        if time.time() > deadline:
+            return DebugResult(debug_id=debug_id, op=op, mode=mode,
+                               error=f"debug poll timeout after {timeout}s")
+        time.sleep(poll_interval)
+
+    try:
+        envelope = _http_get(f"{base}/api/v1/debug/{debug_id}/result")
+    except (urllib.error.URLError, OSError) as e:
+        return DebugResult(debug_id=debug_id, op=op, mode=mode,
+                           error=f"fetch debug result failed: {type(e).__name__}: {e}")
+
+    result = envelope.get("result", envelope) if isinstance(envelope, dict) else {}
+    return DebugResult(
+        debug_id=debug_id,
+        op=op,
+        mode=result.get("mode", mode),
+        verdict=result.get("verdict", "unknown"),
+        summary=_summarize_debug_result(result),
+        findings=result.get("findings", []) or [],
+        raw_log_url=result.get("raw_log_url", ""),
+    )
+
+
+async def debug_and_wait(
+    base_url: str,
+    op: str,
+    *,
+    mode: str,
+    job_id: str,
+    device_id: int,
+    poll_interval: float = 5.0,
+    timeout: float = 1800.0,
+) -> DebugResult:
+    """Async wrapper, 用 asyncio.to_thread 跑同步实现。"""
+    return await asyncio.to_thread(
+        debug_and_wait_sync,
+        base_url, op,
+        mode=mode, job_id=job_id, device_id=device_id,
+        poll_interval=poll_interval, timeout=timeout,
+    )
