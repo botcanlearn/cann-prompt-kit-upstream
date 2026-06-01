@@ -138,9 +138,17 @@ def build_workflow_chapter(
         parts += ["", "## 知识库使用的注意事项", "", kb]
 
     if with_device:
+        # 第 6 点 (Wiki 反馈循环) 仅在 with_wiki 时出现; 否则该位置为空 (避免无 wiki 时
+        # 仍提示模型去调 cann-ask)。
+        wiki_feedback = (
+            "\n6. **Wiki 反馈循环**: 每次 `try_kernel` 拿到失败后, 若失败原因属于 "
+            "AscendC 知识盲区 (API 签名 / 编程范式 / 已知坑 / 工具链) 而非纯 typo, "
+            "应再调一次 `Skill(cann-ask)` 并把失败片段附在查询里。"
+        ) if with_wiki else ""
         device_md = render_template(
             load_md(f"{fixed_prefix}/directives/device_loop"),
             max_iters=str(max_device_iters),
+            WIKI_FEEDBACK=wiki_feedback,
         ).strip()
         parts += ["", "## Device测试代码的注意事项", "", device_md]
 
