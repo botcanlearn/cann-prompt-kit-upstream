@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import glob
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -60,7 +62,7 @@ _OP_W = 12          # 算子名列宽, main() 按本批最长算子名动态调�
 _BAR = "─" * 70
 
 # 状态字形 (UTF-8 安全; 落到日志文件也清晰)
-_GLYPH = {"OK": "✓", "WARN": "⚠", "SKIP": "·", "ERR": "✗", "START": "▶"}
+_GLYPH = {"OK": "✓", "WARN": "⚠", "SKIP": "·", "ERR": "✗", "START": "▶", "CLEAN": "✂"}
 
 
 def _tag(card: int, op: str) -> str:
@@ -211,6 +213,32 @@ def _should_retry(result) -> bool:
     return True
 
 
+def _clean_op_tmp_residue(op: str, card: int) -> None:
+    """A/B 隔离前置: 删 /tmp 下与本算子同名前缀的目录/文件, 防止上次 run 留下的
+    scratch (典型如 /tmp/<op>/kernel.cpp) 被新一次 agent 读到。
+
+    匹配 `/tmp/<op>`、`/tmp/<op>_*`、`/tmp/<op>-*`三种前缀, 目录 rmtree、文件 unlink。
+    失败 (无权限/竞态) 不抛, 只在日志里少打一项。
+    """
+    paths: list[str] = []
+    for pat in (f"/tmp/{op}", f"/tmp/{op}_*", f"/tmp/{op}-*"):
+        paths.extend(glob.glob(pat))
+    cleaned = 0
+    for p in paths:
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
+            cleaned += 1
+        except OSError:
+            pass
+    if cleaned:
+        print(f"  {_GLYPH['CLEAN']} [{_tag(card, op)}] /tmp 清理: {cleaned} 项 "
+              f"({', '.join(os.path.basename(p) for p in paths[:4])}"
+              f"{'…' if len(paths) > 4 else ''})", flush=True)
+
+
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
@@ -221,14 +249,26 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        card: int = -1,
                        sdk_retries: int = 1,
                        save_tries: bool = True,
+                       isolation: bool = True,
                        spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> dict:
-    """生成单算子, 返回一条 result record (供汇总表用)。"""
+    """生成单算子, 返回一条 result record (供汇总表用)。
+
+    isolation=True (默认) 时:
+      (a) 跑前清 /tmp 下与本 op 同名前缀的残留 (上次 run 的 scratch);
+      (b) SDK 端挂 PreToolUse contamination guard, 拦 read 类工具对污染源 (sessions-/
+          output/ / analysis/ / .git / prompts/ / src/ / scripts/ / tools/ / 用户级 .claude/
+          projects/) 的访问; 每条拦截落到 <out_dir>/<op>.guard.log。
+    """
     rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
     if out_path.exists() and not force:
         print(f"  {_GLYPH['SKIP']} [{_tag(card, op)}] 已存在, skip (用 --force 覆盖)")
         rec.update(status="SKIP", note="exists")
         return rec
+
+    if isolation:
+        _clean_op_tmp_residue(op, card)
+    guard_log_path = str(out_dir / f"{op}.guard.log") if isolation else None
 
     extra_allowed: list[str] = []
     enable_skills = False
@@ -249,6 +289,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         feats.append(f"上板≤{max_device_iters}轮")
     if with_progress:
         feats.append("progress")
+    feats.append("isolated" if isolation else "NO-isolation")
     print(f"  {_GLYPH['START']} [{_tag(card, op)}] 启动 · {' · '.join(feats)}")
     start = time.time()
     # stall_timeout=0 表示关闭看门狗 (退化成只有 wall-clock timeout)
@@ -271,6 +312,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             card=card,
             out_dir=str(out_dir),
             save_tries=save_tries,
+            isolation=isolation,
+            guard_log_path=guard_log_path,
         )
         attempt += 1
         append_metric(out_dir, result)  # 每次尝试都记一条 (崩溃那次的 cost 也算进去)
@@ -386,6 +429,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               card=card,
                               sdk_retries=args.sdk_retries,
                               save_tries=args.save_tries,
+                              isolation=not args.no_isolation,
                               spec=spec)
 
 
@@ -463,6 +507,12 @@ def main() -> None:
     parser.add_argument("--no-progress", action="store_true",
                         help="关闭 wiki 反馈复盘日志 (默认: --with-wiki 时开, 落到 "
                              "<out_dir>/<op>.progress.md; 需 Write/Edit 工具权限)")
+    parser.add_argument("--no-isolation", action="store_true",
+                        help="关闭 SDK 端 A/B 污染隔离 (默认开). 隔离包含: (a) 每个算子启动前清 "
+                             "/tmp 下同名前缀残留; (b) SDK PreToolUse hook 拦 agent 对 sessions-/"
+                             "output//analysis//.git/prompts//src//scripts//tools/ 等的 Read/Bash/Grep/"
+                             "Glob 访问, 每条拦截写到 <out_dir>/<op>.guard.log. "
+                             "**仅用于排查 hook 误伤场景**, A/B 对照实验请保持开启。")
     parser.add_argument("--force", action="store_true",
                         help="覆盖已存在的 <op>.txt (默认 skip)")
     parser.add_argument("--no-optional", action="store_true",
@@ -573,6 +623,7 @@ def main() -> None:
     print(_row("Runs", str(args.runs)))
     print(_row("Timeout", f"{args.timeout}s  (stall watchdog {stall})"))
     print(_row("Wiki", wiki))
+    print(_row("Isolation", "OFF (A/B 污染未防护)" if args.no_isolation else "ON (/tmp 清理 + SDK PreToolUse hook)"))
     print(_row("Device", device))
     print(_row("Debug", f"ON · max_iters={args.debug_iterations}" if args.with_debug else "OFF"))
     print(_row("2-string", "ON (cann_bench 只交 kernel+plugin)" if args.cann_bench_2string else "OFF (4-string)"))

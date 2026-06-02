@@ -1,0 +1,900 @@
+"""
+Shared library for trace visualization scripts (compare_trace.py, view_trace.py).
+
+Parses agent trajectory markdown files, groups events into timeline nodes,
+computes per-file unified_diff between try_kernels, and provides HTML rendering
+primitives (CSS, JS, per-node renderer).
+
+Pure standard-library Python. Content is preserved byte-for-byte in details;
+JSON pretty-printing is purely for display.
+"""
+
+from __future__ import annotations
+
+import difflib
+import html
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+
+# ============================================================
+# 1. MARKDOWN PARSER
+# ============================================================
+
+_SECTION_SPLIT_RE = re.compile(r"(?m)^---\s*$")
+_HEADER_RE = re.compile(r"^##\s+(User|Assistant)\b(?:\s*\((?P<meta>[^)]*)\))?\s*$", re.M)
+_TOOL_RE = re.compile(r"^\*\*Tool:\s*(?P<name>[^\*\n]+?)\*\*\s*$", re.M)
+_INPUT_FENCE_OPEN_RE = re.compile(
+    r"^\*\*Input:\*\*\s*\n```(?P<lang>[a-zA-Z0-9_-]*)\s*\n", re.M
+)
+_TOOL_RESULT_FENCE_OPEN_RE = re.compile(
+    r"^\*\*Tool Result:\*\*\s*\n```(?P<lang>[a-zA-Z0-9_-]*)\s*\n", re.M
+)
+
+
+@dataclass
+class RawEvent:
+    """One markdown section, parsed."""
+
+    role: str  # 'user' | 'assistant' | 'meta'
+    meta: str = ""
+    kind: str = "text"  # 'text' | 'tool_call' | 'tool_result' | 'doc_header'
+    text: str = ""
+    tool: str = ""
+    input_raw: str = ""
+    input_json: Optional[Any] = None
+    result_raw: str = ""
+    src_offset: int = 0
+
+
+def _extract_fenced_block(text: str, open_match: re.Match) -> tuple[str, int]:
+    start = open_match.end()
+    close_re = re.compile(r"(?m)^```\s*$")
+    m = close_re.search(text, pos=start)
+    if not m:
+        return text[start:].rstrip(), len(text)
+    content = text[start : m.start()]
+    if content.endswith("\n"):
+        content = content[:-1]
+    return content, m.end()
+
+
+def parse_trajectory(path: Path) -> list[RawEvent]:
+    """Parse a trajectory markdown file into a list of RawEvent."""
+    src = path.read_text(encoding="utf-8")
+    first_header = _HEADER_RE.search(src)
+    if first_header is None:
+        return []
+    doc_header_text = src[: first_header.start()].strip()
+    body = src[first_header.start() :]
+    parts = _SECTION_SPLIT_RE.split(body)
+
+    events: list[RawEvent] = []
+    if doc_header_text:
+        events.append(
+            RawEvent(role="meta", kind="doc_header", text=doc_header_text, src_offset=0)
+        )
+
+    cursor = first_header.start()
+    for part in parts:
+        stripped = part.strip()
+        if not stripped:
+            cursor += len(part) + 3
+            continue
+        header = _HEADER_RE.search(part)
+        if header is None:
+            cursor += len(part) + 3
+            continue
+
+        role_str = header.group(1).lower()
+        meta_str = header.group("meta") or ""
+        after_header = part[header.end() :].lstrip("\n")
+
+        tool_match = _TOOL_RE.search(after_header)
+        result_match = _TOOL_RESULT_FENCE_OPEN_RE.search(after_header)
+
+        if role_str == "assistant" and tool_match:
+            tool_name = tool_match.group("name").strip()
+            input_match = _INPUT_FENCE_OPEN_RE.search(after_header, pos=tool_match.end())
+            input_raw = ""
+            input_json: Optional[Any] = None
+            if input_match:
+                input_raw, _ = _extract_fenced_block(after_header, input_match)
+                stripped_in = input_raw.lstrip()
+                if stripped_in.startswith("{") or stripped_in.startswith("["):
+                    try:
+                        input_json = json.loads(input_raw)
+                    except json.JSONDecodeError:
+                        input_json = None
+            prose_before = after_header[: tool_match.start()].strip()
+            if prose_before:
+                events.append(
+                    RawEvent(
+                        role="assistant", meta=meta_str, kind="text",
+                        text=prose_before, src_offset=cursor,
+                    )
+                )
+            events.append(
+                RawEvent(
+                    role="assistant", meta=meta_str, kind="tool_call",
+                    tool=tool_name, input_raw=input_raw, input_json=input_json,
+                    src_offset=cursor,
+                )
+            )
+        elif role_str == "user" and result_match:
+            result_raw, _ = _extract_fenced_block(after_header, result_match)
+            events.append(
+                RawEvent(
+                    role="user", meta=meta_str, kind="tool_result",
+                    result_raw=result_raw, src_offset=cursor,
+                )
+            )
+        else:
+            events.append(
+                RawEvent(
+                    role=role_str, meta=meta_str, kind="text",
+                    text=after_header.strip(), src_offset=cursor,
+                )
+            )
+        cursor += len(part) + 3
+
+    return events
+
+
+# ============================================================
+# 2. EVENT → TIMELINE NODE GROUPING
+# ============================================================
+
+_WIKI_SEARCH = "mcp__cann-wiki__wiki_search"
+_WIKI_GET_PAGE = "mcp__cann-wiki__wiki_get_page"
+_TRY_KERNEL = "mcp__kernel__try_kernel"
+_SUBMIT_KERNEL = "mcp__kernel__submit_kernel_4string"
+_SUBMIT_KERNEL_ALT = "mcp__kernel__submit_kernel"  # MKB 6-string variant
+_SUBMIT_KERNEL_2 = "mcp__kernel__submit_kernel_2string"  # 2-string variant
+
+# Tools that get their own rich rendering (specific kinds).
+_RICH_TOOLS = {
+    _WIKI_SEARCH, _WIKI_GET_PAGE,
+    _TRY_KERNEL, _SUBMIT_KERNEL, _SUBMIT_KERNEL_ALT, _SUBMIT_KERNEL_2,
+    "Write", "Edit",
+}
+
+# Minimum chars for an assistant text segment to appear as its own node.
+_LARGE_TEXT_MIN_CHARS = 80
+
+
+@dataclass
+class Node:
+    """A timeline display node."""
+
+    kind: str
+    title: str
+    summary: str
+    details: dict
+    sync_idx: int = -1
+    is_sync: bool = False
+
+
+def build_nodes(events: list[RawEvent]) -> list[Node]:
+    """Convert raw events into a list of display nodes.
+
+    Every assistant tool call becomes a node (no omissions). The wiki_search /
+    wiki_get_page / try_kernel / submit_kernel nodes also absorb the immediately
+    following tool_result (and, for try_kernel, the next assistant text as
+    "reaction"). Unknown tools fall back to a compact "generic_tool" node.
+    """
+    nodes: list[Node] = []
+    seen_initial_task = False
+    i = 0
+    while i < len(events):
+        ev = events[i]
+
+        if ev.kind == "doc_header":
+            i += 1
+            continue
+
+        if ev.role == "user" and ev.kind == "text":
+            # First user-text section in the trace is the task description.
+            # Any later user-text section is a system message (e.g. system-reminder
+            # injected mid-conversation) — render as its own dim kind.
+            if not seen_initial_task:
+                seen_initial_task = True
+                nodes.append(
+                    Node(
+                        kind="initial_task",
+                        title="Task",
+                        summary=_first_line(ev.text, 100),
+                        details={"text": ev.text},
+                    )
+                )
+            else:
+                nodes.append(
+                    Node(
+                        kind="user_text",
+                        title="User",
+                        summary=_first_line(ev.text, 140),
+                        details={"text": ev.text},
+                    )
+                )
+            i += 1
+            continue
+
+        if ev.kind == "tool_call":
+            tool = ev.tool
+
+            if tool == _WIKI_SEARCH:
+                result_raw, i = _consume_result(events, i)
+                query = _safe_get(ev.input_json, "query", "")
+                phase = _safe_get(ev.input_json, "phase", "")
+                nodes.append(
+                    Node(
+                        kind="wiki_search", title="wiki_search",
+                        summary=(f"[{phase}] " if phase else "") + _first_line(query, 140),
+                        details={
+                            "input_raw": ev.input_raw,
+                            "input_json": ev.input_json,
+                            "result_raw": result_raw,
+                        },
+                    )
+                )
+                continue
+
+            if tool == _WIKI_GET_PAGE:
+                result_raw, i = _consume_result(events, i)
+                ids = _safe_get(ev.input_json, "ids", [])
+                ids_str = ", ".join(ids) if isinstance(ids, list) else str(ids)
+                nodes.append(
+                    Node(
+                        kind="wiki_get_page", title="wiki_get_page",
+                        summary=_first_line(ids_str, 140),
+                        details={
+                            "input_raw": ev.input_raw,
+                            "input_json": ev.input_json,
+                            "result_raw": result_raw,
+                        },
+                    )
+                )
+                continue
+
+            if tool in (_TRY_KERNEL, _SUBMIT_KERNEL, _SUBMIT_KERNEL_ALT, _SUBMIT_KERNEL_2):
+                result_raw, i = _consume_result(events, i)
+                # absorb following assistant text as reaction
+                reaction = ""
+                while i < len(events) and events[i].role == "assistant" and events[i].kind == "text":
+                    if reaction:
+                        reaction += "\n\n"
+                    reaction += events[i].text
+                    i += 1
+                code = {
+                    "kernel_src": _safe_get(ev.input_json, "kernel_src", ""),
+                    "launch_h_src": _safe_get(ev.input_json, "launch_h_src", ""),
+                    "plugin_src": _safe_get(ev.input_json, "plugin_src", ""),
+                    "cmake_src": _safe_get(ev.input_json, "cmake_src", ""),
+                }
+                verdict, score, summary_line = _parse_try_kernel_result(result_raw)
+                kind = "try_kernel" if tool == _TRY_KERNEL else "submit_kernel"
+                title = "try_kernel" if tool == _TRY_KERNEL else tool.split("__")[-1]
+                nodes.append(
+                    Node(
+                        kind=kind, title=title, summary=summary_line,
+                        details={
+                            "input_raw": ev.input_raw, "code": code,
+                            "result_raw": result_raw, "reaction": reaction,
+                            "verdict": verdict, "score": score,
+                        },
+                        is_sync=True,
+                    )
+                )
+                continue
+
+            if tool == "Write":
+                result_raw, i = _consume_result(events, i)
+                fp = _safe_get(ev.input_json, "file_path", "")
+                content = _safe_get(ev.input_json, "content", "")
+                nodes.append(
+                    Node(
+                        kind="write", title="Write", summary=fp,
+                        details={
+                            "file_path": fp, "content": content,
+                            "input_raw": ev.input_raw, "result_raw": result_raw,
+                        },
+                    )
+                )
+                continue
+
+            if tool == "Edit":
+                result_raw, i = _consume_result(events, i)
+                fp = _safe_get(ev.input_json, "file_path", "")
+                old_s = _safe_get(ev.input_json, "old_string", "")
+                new_s = _safe_get(ev.input_json, "new_string", "")
+                nodes.append(
+                    Node(
+                        kind="edit", title="Edit",
+                        summary=f"{fp}  —  {_first_line(old_s, 80)}",
+                        details={
+                            "file_path": fp, "old_string": old_s, "new_string": new_s,
+                            "input_raw": ev.input_raw, "result_raw": result_raw,
+                        },
+                    )
+                )
+                continue
+
+            # GENERIC TOOL FALLBACK (Bash / Read / Grep / Glob / TodoWrite / Skill /
+            # Agent / ToolSearch / WebFetch / WebSearch / NotebookEdit / etc.)
+            result_raw, i = _consume_result(events, i)
+            summary = _generic_tool_summary(tool, ev.input_json, ev.input_raw)
+            nodes.append(
+                Node(
+                    kind="generic_tool", title=tool, summary=summary,
+                    details={
+                        "tool_name": tool,
+                        "input_raw": ev.input_raw, "input_json": ev.input_json,
+                        "result_raw": result_raw,
+                    },
+                )
+            )
+            continue
+
+        if ev.role == "assistant" and ev.kind == "text":
+            stripped = ev.text.strip()
+            if len(stripped) >= _LARGE_TEXT_MIN_CHARS:
+                nodes.append(
+                    Node(
+                        kind="assistant_text", title="Agent",
+                        summary=_first_line(stripped, 140),
+                        details={"text": ev.text},
+                    )
+                )
+            else:
+                # short utterance — still preserve as small node so coverage stays complete
+                nodes.append(
+                    Node(
+                        kind="assistant_text_small", title="Agent",
+                        summary=_first_line(stripped, 140),
+                        details={"text": ev.text},
+                    )
+                )
+            i += 1
+            continue
+
+        # Stray tool_result without a call etc.
+        i += 1
+
+    sync_idx = 0
+    for n in nodes:
+        n.sync_idx = sync_idx
+        if n.is_sync:
+            sync_idx += 1
+    return nodes
+
+
+def _consume_result(events: list[RawEvent], i: int) -> tuple[str, int]:
+    """If the next event is a tool_result, return its raw text and advance i past
+    BOTH events. Otherwise just advance past the current call."""
+    if i + 1 < len(events) and events[i + 1].kind == "tool_result":
+        return events[i + 1].result_raw, i + 2
+    return "", i + 1
+
+
+def _generic_tool_summary(tool: str, input_json: Any, input_raw: str) -> str:
+    """One-line headline for a generic tool. Per-tool best-effort field extraction."""
+    if not isinstance(input_json, dict):
+        return _first_line(input_raw, 140)
+    if tool == "Bash":
+        cmd = input_json.get("command", "")
+        desc = input_json.get("description", "")
+        return _first_line(cmd, 140) + (f"   ({desc})" if desc else "")
+    if tool == "Read":
+        fp = input_json.get("file_path", "")
+        bits = [fp]
+        if "offset" in input_json:
+            bits.append(f"offset={input_json['offset']}")
+        if "limit" in input_json:
+            bits.append(f"limit={input_json['limit']}")
+        return "  ".join(str(x) for x in bits if x)
+    if tool == "Grep":
+        pat = input_json.get("pattern", "")
+        path = input_json.get("path", "")
+        glob = input_json.get("glob", "")
+        bits = [f"/{pat}/" if pat else ""]
+        if path:
+            bits.append(f"in {path}")
+        if glob:
+            bits.append(f"glob={glob}")
+        return "  ".join(b for b in bits if b)
+    if tool == "Glob":
+        return input_json.get("pattern", "")
+    if tool == "TodoWrite":
+        todos = input_json.get("todos", [])
+        if isinstance(todos, list):
+            return f"{len(todos)} todos: " + _first_line(
+                "; ".join(str(t.get("content") or t.get("activeForm") or "") for t in todos[:3]),
+                120,
+            )
+        return _first_line(input_raw, 140)
+    if tool == "Skill":
+        return input_json.get("skill", "")
+    if tool == "Agent":
+        st = input_json.get("subagent_type", "")
+        desc = input_json.get("description", "")
+        return (f"[{st}] " if st else "") + desc
+    if tool == "ToolSearch":
+        return input_json.get("query", "")
+    if tool in ("WebFetch", "WebSearch"):
+        return input_json.get("url", "") or input_json.get("query", "")
+    if tool == "NotebookEdit":
+        return input_json.get("notebook_path", "")
+    # Fallback: first-line of the raw JSON.
+    return _first_line(input_raw, 140)
+
+
+# ============================================================
+# 3. ALIGNMENT (used by compare_trace.py)
+# ============================================================
+
+@dataclass
+class Phase:
+    pre_left: list[Node] = field(default_factory=list)
+    pre_right: list[Node] = field(default_factory=list)
+    sync_left: Optional[Node] = None
+    sync_right: Optional[Node] = None
+
+
+def align_traces(nodes_left: list[Node], nodes_right: list[Node]) -> list[Phase]:
+    pl = _split_into_phases(nodes_left)
+    pr = _split_into_phases(nodes_right)
+    out: list[Phase] = []
+    for i in range(max(len(pl), len(pr))):
+        l_pre, l_sync = pl[i] if i < len(pl) else ([], None)
+        r_pre, r_sync = pr[i] if i < len(pr) else ([], None)
+        out.append(Phase(pre_left=l_pre, pre_right=r_pre, sync_left=l_sync, sync_right=r_sync))
+    return out
+
+
+def _split_into_phases(nodes: list[Node]) -> list[tuple[list[Node], Optional[Node]]]:
+    phases: list[tuple[list[Node], Optional[Node]]] = []
+    cur: list[Node] = []
+    for n in nodes:
+        if n.is_sync:
+            phases.append((cur, n))
+            cur = []
+        else:
+            cur.append(n)
+    if cur:
+        phases.append((cur, None))
+    return phases
+
+
+# ============================================================
+# 4. DIFF
+# ============================================================
+
+FILE_KEYS = ["kernel_src", "launch_h_src", "plugin_src", "cmake_src"]
+FILE_LABELS = {
+    "kernel_src": "kernel.cpp",
+    "launch_h_src": "launch.h",
+    "plugin_src": "plugin.cpp",
+    "cmake_src": "CMakeLists.txt",
+}
+
+
+def compute_diffs(nodes: list[Node]) -> None:
+    prev_code: dict[str, str] = {k: "" for k in FILE_KEYS}
+    for n in nodes:
+        if n.kind not in ("try_kernel", "submit_kernel"):
+            continue
+        code = n.details.get("code") or {}
+        diffs: dict[str, str] = {}
+        for k in FILE_KEYS:
+            a = (prev_code.get(k) or "").splitlines(keepends=True)
+            b = (code.get(k) or "").splitlines(keepends=True)
+            diff_iter = difflib.unified_diff(
+                a, b,
+                fromfile=f"prev/{FILE_LABELS[k]}",
+                tofile=f"this/{FILE_LABELS[k]}",
+                n=3,
+            )
+            diffs[k] = "".join(diff_iter)
+        n.details["diffs"] = diffs
+        prev_code = {k: (code.get(k) or "") for k in FILE_KEYS}
+
+
+# ============================================================
+# 5. HTML RENDERING (shared CSS/JS + per-node renderer)
+# ============================================================
+
+CSS_BASE = r"""
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; background: #f6f7f9; color: #222; }
+.topbar { position: sticky; top: 0; z-index: 100; background: #1f2937; color: #fff; padding: 10px 18px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 1px 4px rgba(0,0,0,.15); }
+.topbar h1 { margin: 0; font-size: 16px; font-weight: 600; }
+.topbar .controls button { background: #374151; color: #fff; border: 1px solid #4b5563; border-radius: 4px; padding: 4px 10px; margin-left: 8px; cursor: pointer; font-size: 12px; }
+.topbar .controls button:hover { background: #4b5563; }
+.legend { background: #fff; padding: 8px 18px; border-bottom: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; }
+.legend span { display: inline-block; margin-right: 14px; }
+.legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.col-header { background: #fff; padding: 10px 14px; font-weight: 600; border-bottom: 2px solid #d1d5db; position: sticky; top: 42px; z-index: 50; min-width: 0; }
+.cell { background: #fff; padding: 0; border-bottom: 1px solid #e5e7eb; min-width: 0; overflow: hidden; }
+.cell.empty { background: #fafafa; padding: 8px; font-style: italic; color: #9ca3af; font-size: 12px; text-align: center; }
+.sync-row .cell { background: #fff7ed; border-top: 2px solid #fb923c; border-bottom: 2px solid #fb923c; padding: 0; }
+.node { border-left: 3px solid #e5e7eb; padding: 8px 12px; margin: 6px 8px; background: #fff; border-radius: 0 4px 4px 0; min-width: 0; max-width: calc(100% - 16px); }
+.node-wiki_search { border-left-color: #3b82f6; }
+.node-wiki_get_page { border-left-color: #6366f1; }
+.node-write { border-left-color: #14b8a6; }
+.node-edit { border-left-color: #0ea5e9; }
+.node-assistant_text { border-left-color: #94a3b8; }
+.node-assistant_text_small { border-left-color: #d1d5db; opacity: 0.85; }
+.node-assistant_text_small .node-summary { color: #6b7280; font-size: 12px; }
+.node-try_kernel { border-left-color: #f97316; background: #fffbeb; }
+.node-submit_kernel { border-left-color: #ef4444; background: #fef2f2; }
+.node-initial_task { border-left-color: #8b5cf6; }
+.node-user_text { border-left-color: #a78bfa; opacity: 0.9; }
+.node-user_text .node-summary { color: #5b21b6; }
+.node-generic_tool { border-left-color: #cbd5e1; }
+.node-generic_tool .node-title { color: #475569; }
+.node-header { display: flex; justify-content: space-between; cursor: pointer; user-select: none; align-items: baseline; gap: 8px; }
+.node-title { font-weight: 600; font-size: 13px; color: #1f2937; }
+.node-kind { font-size: 11px; color: #9ca3af; text-transform: uppercase; letter-spacing: .04em; margin-left: 6px; }
+.node-summary { font-size: 13px; color: #4b5563; margin-top: 3px; word-break: break-word; overflow-wrap: anywhere; white-space: pre-wrap; }
+.node-toggle { color: #6b7280; font-size: 11px; padding: 1px 6px; border: 1px solid #d1d5db; border-radius: 3px; flex-shrink: 0; }
+.node-details { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px dashed #e5e7eb; min-width: 0; max-width: 100%; }
+.node.expanded .node-details { display: block; }
+.node-details .label { font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: .04em; margin: 8px 0 4px; }
+pre.code { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 4px; overflow-x: auto; overflow-y: auto; font-family: 'SFMono-Regular','Consolas','Liberation Mono','Menlo',monospace; font-size: 12px; line-height: 1.4; white-space: pre; max-height: 500px; max-width: 100%; }
+pre.code.json { background: #0b1220; }
+pre.text { background: #f3f4f6; padding: 10px 12px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; max-height: 480px; overflow-y: auto; max-width: 100%; }
+.diff-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; max-width: 100%; }
+.diff-buttons button { background: #f3f4f6; border: 1px solid #d1d5db; padding: 3px 10px; border-radius: 3px; font-size: 12px; cursor: pointer; }
+.diff-buttons button:hover { background: #e5e7eb; }
+.diff-buttons button.active { background: #fb923c; color: #fff; border-color: #fb923c; }
+.diff-pane { display: none; min-width: 0; max-width: 100%; }
+.diff-pane.active { display: block; }
+.diff { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 4px; overflow-x: auto; overflow-y: auto; font-family: 'SFMono-Regular','Consolas','Liberation Mono','Menlo',monospace; font-size: 12px; line-height: 1.4; max-height: 500px; max-width: 100%; white-space: pre; }
+.diff .d-add { color: #86efac; background: rgba(34,197,94,.10); display: block; }
+.diff .d-del { color: #fca5a5; background: rgba(239,68,68,.10); display: block; }
+.diff .d-hunk { color: #c4b5fd; background: rgba(139,92,246,.12); display: block; }
+.diff .d-file { color: #fcd34d; display: block; }
+.diff .d-ctx { display: block; color: #94a3b8; }
+.try-kernel-diffs { min-width: 0; max-width: 100%; }
+.score-pill { display: inline-block; background: #fed7aa; color: #9a3412; font-weight: 600; padding: 1px 8px; border-radius: 10px; font-size: 11px; margin-left: 6px; }
+.score-pill.fail { background: #fecaca; color: #991b1b; }
+.score-pill.full { background: #bbf7d0; color: #14532d; }
+.muted { color: #6b7280; font-size: 12px; }
+.sync-marker { font-size: 11px; color: #c2410c; font-weight: 600; padding: 4px 10px; background: #ffedd5; border-bottom: 1px solid #fdba74; }
+"""
+
+CSS_TWO_COLUMN = r"""
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0; padding: 12px; }
+.col-left .col-header { border-right: 1px solid #e5e7eb; }
+.phase { display: contents; }
+.cell.left { border-right: 1px solid #e5e7eb; }
+.sync-row { display: contents; }
+"""
+
+CSS_ONE_COLUMN = r"""
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding: 12px; }
+.cell { border-right: none; }
+.sync-row .cell { border-left: none; border-right: none; }
+"""
+
+JS_INTERACT = r"""
+function toggleNode(el) {
+  el.classList.toggle('expanded');
+  var btn = el.querySelector('.node-toggle');
+  if (btn) btn.textContent = el.classList.contains('expanded') ? '−' : '+';
+}
+function showDiff(btn, paneId) {
+  var parent = btn.closest('.try-kernel-diffs');
+  parent.querySelectorAll('.diff-buttons button').forEach(function(b){b.classList.remove('active');});
+  parent.querySelectorAll('.diff-pane').forEach(function(p){p.classList.remove('active');});
+  btn.classList.add('active');
+  var pane = document.getElementById(paneId);
+  if (pane) pane.classList.add('active');
+}
+function expandAll() { document.querySelectorAll('.node').forEach(function(n){ n.classList.add('expanded'); var b=n.querySelector('.node-toggle'); if(b)b.textContent='−'; }); }
+function collapseAll() { document.querySelectorAll('.node').forEach(function(n){ n.classList.remove('expanded'); var b=n.querySelector('.node-toggle'); if(b)b.textContent='+'; }); }
+function filterKinds() {
+  var checks = document.querySelectorAll('.kind-filter input[type=checkbox]');
+  var hidden = new Set();
+  checks.forEach(function(c){ if(!c.checked) hidden.add(c.dataset.kind); });
+  document.querySelectorAll('.node').forEach(function(n){
+    var k = (n.className.match(/node-([a-z_]+)/) || [])[1];
+    n.style.display = hidden.has(k) ? 'none' : '';
+  });
+}
+document.addEventListener('click', function(e){
+  var hdr = e.target.closest('.node-header');
+  if (!hdr) return;
+  if (e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return;
+  toggleNode(hdr.parentElement);
+});
+"""
+
+
+def esc(s: str) -> str:
+    return html.escape(s or "", quote=True)
+
+
+def _pretty_json(value: Any, raw_fallback: str) -> str:
+    if value is None:
+        return raw_fallback
+    try:
+        return json.dumps(value, indent=2, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return raw_fallback
+
+
+def _pretty_maybe_json(raw: str) -> tuple[str, bool]:
+    if not raw:
+        return raw, False
+    stripped = raw.lstrip()
+    if not (stripped.startswith("{") or stripped.startswith("[")):
+        return raw, False
+    try:
+        return json.dumps(json.loads(raw), indent=2, ensure_ascii=False), True
+    except (json.JSONDecodeError, ValueError):
+        return raw, False
+
+
+def _render_diff(diff_text: str) -> str:
+    if not diff_text:
+        return '<pre class="diff"><span class="d-ctx">(no changes)</span></pre>'
+    lines = diff_text.splitlines()
+    out = ['<pre class="diff">']
+    for line in lines:
+        cls = "d-ctx"
+        if line.startswith("+++") or line.startswith("---"):
+            cls = "d-file"
+        elif line.startswith("@@"):
+            cls = "d-hunk"
+        elif line.startswith("+"):
+            cls = "d-add"
+        elif line.startswith("-"):
+            cls = "d-del"
+        out.append(f'<span class="{cls}">{esc(line) or "&nbsp;"}</span>')
+    out.append("</pre>")
+    return "".join(out)
+
+
+def render_node(node: Node, side: str, idx: int) -> str:
+    kind = node.kind
+    title = node.title
+    summary = node.summary or ""
+    cls = f"node node-{kind}"
+
+    score_html = ""
+    if kind in ("try_kernel", "submit_kernel"):
+        score = node.details.get("score")
+        verdict = node.details.get("verdict", "")
+        if score is not None:
+            pill_cls = ""
+            if isinstance(score, (int, float)):
+                if score >= 95:
+                    pill_cls = "full"
+                elif score < 30:
+                    pill_cls = "fail"
+            score_html = f'<span class="score-pill {pill_cls}">{esc(str(score))} {esc(verdict)}</span>'
+
+    parts: list[str] = []
+    parts.append(f'<div class="{cls}" data-side="{side}" data-idx="{idx}">')
+    parts.append('  <div class="node-header">')
+    parts.append(
+        f'    <span><span class="node-title">{esc(title)}</span>'
+        f'<span class="node-kind">{esc(kind)}</span>{score_html}</span>'
+        f'    <button class="node-toggle">+</button>'
+    )
+    parts.append("  </div>")
+    parts.append(f'  <div class="node-summary">{esc(summary)}</div>')
+    parts.append('  <div class="node-details">')
+    parts.append(_render_node_details(node, side, idx))
+    parts.append("  </div>")
+    parts.append("</div>")
+    return "\n".join(parts)
+
+
+def _render_node_details(node: Node, side: str, idx: int) -> str:
+    kind = node.kind
+    d = node.details
+    out: list[str] = []
+
+    if kind == "initial_task":
+        out.append('<div class="label">Task description</div>')
+        out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
+
+    elif kind == "user_text":
+        out.append('<div class="label">User-role text (system-reminder or mid-conversation injection)</div>')
+        out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
+
+    elif kind in ("assistant_text", "assistant_text_small"):
+        out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
+
+    elif kind in ("wiki_search", "wiki_get_page"):
+        pretty_in = _pretty_json(d.get("input_json"), d.get("input_raw", ""))
+        out.append('<div class="label">Input</div>')
+        out.append(f'<pre class="code json">{esc(pretty_in)}</pre>')
+        result_raw = d.get("result_raw", "")
+        pretty_res, _ = _pretty_maybe_json(result_raw)
+        out.append('<div class="label">Result</div>')
+        out.append(f'<pre class="code">{esc(pretty_res)}</pre>')
+
+    elif kind == "write":
+        out.append('<div class="label">File</div>')
+        out.append(f'<pre class="text">{esc(d.get("file_path", ""))}</pre>')
+        out.append('<div class="label">Content</div>')
+        out.append(f'<pre class="code">{esc(d.get("content", ""))}</pre>')
+        out.append('<div class="label">Tool Result</div>')
+        out.append(f'<pre class="text">{esc(d.get("result_raw", ""))}</pre>')
+
+    elif kind == "edit":
+        out.append('<div class="label">File</div>')
+        out.append(f'<pre class="text">{esc(d.get("file_path", ""))}</pre>')
+        out.append('<div class="label">old_string</div>')
+        out.append(f'<pre class="code">{esc(d.get("old_string", ""))}</pre>')
+        out.append('<div class="label">new_string</div>')
+        out.append(f'<pre class="code">{esc(d.get("new_string", ""))}</pre>')
+        out.append('<div class="label">Tool Result</div>')
+        out.append(f'<pre class="text">{esc(d.get("result_raw", ""))}</pre>')
+
+    elif kind == "generic_tool":
+        out.append(f'<div class="label">Tool: {esc(d.get("tool_name", ""))}</div>')
+        pretty_in = _pretty_json(d.get("input_json"), d.get("input_raw", ""))
+        out.append('<div class="label">Input</div>')
+        out.append(f'<pre class="code json">{esc(pretty_in)}</pre>')
+        result_raw = d.get("result_raw", "")
+        pretty_res, was_json = _pretty_maybe_json(result_raw)
+        out.append('<div class="label">Tool Result</div>')
+        out.append(f'<pre class="{"code" if was_json else "text"}">{esc(pretty_res)}</pre>')
+
+    elif kind in ("try_kernel", "submit_kernel"):
+        code = d.get("code") or {}
+        diffs = d.get("diffs") or {}
+        prefix = f"diff-{side}-{idx}"
+        out.append('<div class="try-kernel-diffs">')
+        out.append('<div class="label">Per-file diff vs previous try_kernel</div>')
+        out.append('<div class="diff-buttons">')
+        for k in FILE_KEYS:
+            label = FILE_LABELS[k]
+            unchanged = "" if (diffs.get(k) or "").strip() else " (unchanged)"
+            out.append(
+                f'<button onclick="showDiff(this, \'{prefix}-{k}\')">'
+                f'diff {esc(label)}{esc(unchanged)}</button>'
+            )
+        for k in FILE_KEYS:
+            label = FILE_LABELS[k]
+            out.append(
+                f'<button onclick="showDiff(this, \'{prefix}-{k}-raw\')">'
+                f'raw {esc(label)}</button>'
+            )
+        out.append("</div>")
+        for k in FILE_KEYS:
+            out.append(f'<div class="diff-pane" id="{prefix}-{k}">')
+            out.append(_render_diff(diffs.get(k, "")))
+            out.append("</div>")
+        for k in FILE_KEYS:
+            content = code.get(k) or ""
+            out.append(f'<div class="diff-pane" id="{prefix}-{k}-raw">')
+            out.append(f'<pre class="code">{esc(content)}</pre>')
+            out.append("</div>")
+        out.append("</div>")
+
+        out.append('<div class="label">Tool Result</div>')
+        out.append(f'<pre class="text">{esc(d.get("result_raw", ""))}</pre>')
+
+        reaction = d.get("reaction") or ""
+        if reaction:
+            out.append('<div class="label">Agent reaction (next assistant message)</div>')
+            out.append(f'<pre class="text">{esc(reaction)}</pre>')
+
+        out.append('<div class="label">Raw input JSON</div>')
+        pretty_raw, _ = _pretty_maybe_json(d.get("input_raw", ""))
+        out.append(f'<pre class="code json">{esc(pretty_raw)}</pre>')
+
+    return "\n".join(out)
+
+
+# ============================================================
+# 6. LEGEND HELPER (filter checkboxes used by both renderers)
+# ============================================================
+
+# All node kinds that may appear; used for the legend / filter UI.
+KIND_DOTS = [
+    ("try_kernel", "#f97316", "try_kernel (sync)"),
+    ("submit_kernel", "#ef4444", "submit_kernel"),
+    ("wiki_search", "#3b82f6", "wiki_search"),
+    ("wiki_get_page", "#6366f1", "wiki_get_page"),
+    ("write", "#14b8a6", "Write"),
+    ("edit", "#0ea5e9", "Edit"),
+    ("assistant_text", "#94a3b8", "Agent text"),
+    ("assistant_text_small", "#d1d5db", "Agent text (small)"),
+    ("generic_tool", "#cbd5e1", "Bash/Read/Grep/..."),
+    ("initial_task", "#8b5cf6", "Task"),
+    ("user_text", "#a78bfa", "User-role text"),
+]
+
+
+def render_legend_and_filter(nodes_groups: list[tuple[str, list[Node]]]) -> str:
+    """Build the legend + per-kind filter checkboxes. nodes_groups is a list of
+    (label, nodes) — for compare we pass [(LEFT, l), (RIGHT, r)]; for view a
+    single [(label, n)]."""
+    sync_counts = []
+    for label, nodes in nodes_groups:
+        n_sync = sum(1 for n in nodes if n.is_sync)
+        n_try = sum(1 for n in nodes if n.kind == "try_kernel")
+        sync_counts.append(f"<span><b>{esc(label)}</b> — {n_sync} sync points "
+                           f"({n_try} try_kernel)</span>")
+    out = ['<div class="legend">']
+    out.extend(sync_counts)
+    out.append('<span class="kind-filter" style="margin-left:14px">filter:')
+    for k, color, label in KIND_DOTS:
+        out.append(
+            f'<label style="margin-left:10px;cursor:pointer">'
+            f'<input type="checkbox" data-kind="{k}" checked onchange="filterKinds()"> '
+            f'<span class="dot" style="background:{color}"></span>{esc(label)}'
+            f'</label>'
+        )
+    out.append("</span>")
+    out.append("</div>")
+    return "".join(out)
+
+
+# ============================================================
+# 7. HELPERS
+# ============================================================
+
+def _first_line(s: str, max_chars: int = 100) -> str:
+    s = (s or "").strip()
+    if not s:
+        return ""
+    nl = s.find("\n")
+    if nl != -1:
+        s = s[:nl]
+    if len(s) > max_chars:
+        return s[: max_chars - 1] + "…"
+    return s
+
+
+def _safe_get(obj: Any, key: str, default: Any) -> Any:
+    if isinstance(obj, dict):
+        v = obj.get(key, default)
+        return v if v is not None else default
+    return default
+
+
+_TRY_KERNEL_VERDICT_RE = re.compile(
+    r"try_kernel attempt\s+(?P<a>\d+)/(?P<t>\d+)?[^,]*,?\s*verdict=(?P<verdict>[a-z_]+)"
+)
+_TRY_KERNEL_SCORE_RE = re.compile(r"score=(?P<s>[\d.]+)/100")
+_TRY_KERNEL_PASS_RE = re.compile(r"cases\s+(?P<p>\d+)/(?P<n>\d+)\s+passed")
+
+
+def _parse_try_kernel_result(text: str) -> tuple[str, Optional[float], str]:
+    if not text:
+        return "", None, ""
+    verdict = ""
+    score: Optional[float] = None
+    cases = ""
+    m = _TRY_KERNEL_VERDICT_RE.search(text)
+    if m:
+        verdict = m.group("verdict")
+    m = _TRY_KERNEL_SCORE_RE.search(text)
+    if m:
+        try:
+            score = round(float(m.group("s")), 2)
+        except ValueError:
+            score = None
+    m = _TRY_KERNEL_PASS_RE.search(text)
+    if m:
+        cases = f"{m.group('p')}/{m.group('n')}"
+    bits: list[str] = []
+    if verdict:
+        bits.append(verdict)
+    if cases:
+        bits.append(f"cases {cases}")
+    if score is not None:
+        bits.append(f"score {score}")
+    if not bits:
+        return "", None, _first_line(text, 140)
+    return verdict, score, " · ".join(bits)

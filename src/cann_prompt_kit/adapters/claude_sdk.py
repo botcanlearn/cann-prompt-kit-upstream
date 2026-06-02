@@ -377,6 +377,8 @@ async def run_generation(
     card: int = -1,
     out_dir: str | None = None,
     save_tries: bool = True,
+    isolation: bool = True,
+    guard_log_path: str | None = None,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
@@ -386,6 +388,10 @@ async def run_generation(
     stall_timeout: 单条 SDK stream 消息间最大允许间隔, 默认 900s. 超时视为死锁
         (典型 try_kernel ≈ 660s + 思考间隔, 900s 留一定 margin). 触发后整轮 abort
         并写 metric.error='stalled: ...'.
+    isolation=True (默认) 在 SDK 端挂一个 PreToolUse hook, 拦 agent 对污染源 (上一轮
+        sessions-*/、output/、analysis/、.git、prompts/、src/、scripts/、tools/ 等) 的 Read/
+        Bash/Grep/Glob 访问, 保证 A/B 对照不互相串。每条拦截会追加到 guard_log_path
+        (若提供) 的 JSONL 审计文件。详见 adapters/contamination_guard.py。
     """
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
@@ -405,6 +411,12 @@ async def run_generation(
     if extra_allowed_tools:
         allowed_tools = allowed_tools + list(extra_allowed_tools)
 
+    hooks_arg = None
+    guard_close: Callable[[], None] = lambda: None
+    if isolation:
+        from cann_prompt_kit.adapters.contamination_guard import build_guard
+        hooks_arg, guard_close = build_guard(guard_log_path)
+
     options = ClaudeAgentOptions(
         cwd=cwd,
         allowed_tools=allowed_tools,
@@ -412,6 +424,7 @@ async def run_generation(
         permission_mode="bypassPermissions",
         setting_sources=["project"] if enable_skills else [],
         skills="all" if enable_skills else None,
+        hooks=hooks_arg,
     )
 
     result = KernelResult(op=op)
@@ -454,17 +467,20 @@ async def run_generation(
                     pass
 
     try:
-        await asyncio.wait_for(_drive(), timeout=timeout)
-    except asyncio.TimeoutError:
-        result.error = f"timeout after {timeout}s"
-    except StalledError as e:
-        result.error = f"stalled: {e}"
-    except CLINotFoundError as e:
-        result.error = f"CLINotFoundError: {e}"
-    except (CLIConnectionError, CLIJSONDecodeError, ProcessError) as e:
-        result.error = f"{type(e).__name__}: {e}"
-    except Exception as e:  # noqa: BLE001
-        result.error = f"{type(e).__name__}: {e}"
+        try:
+            await asyncio.wait_for(_drive(), timeout=timeout)
+        except asyncio.TimeoutError:
+            result.error = f"timeout after {timeout}s"
+        except StalledError as e:
+            result.error = f"stalled: {e}"
+        except CLINotFoundError as e:
+            result.error = f"CLINotFoundError: {e}"
+        except (CLIConnectionError, CLIJSONDecodeError, ProcessError) as e:
+            result.error = f"{type(e).__name__}: {e}"
+        except Exception as e:  # noqa: BLE001
+            result.error = f"{type(e).__name__}: {e}"
+    finally:
+        guard_close()
 
     if result.duration_s == 0.0:
         result.duration_s = time.time() - start

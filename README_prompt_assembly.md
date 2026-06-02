@@ -7,7 +7,7 @@
 > cpk-gen-claude --ops sigmoid --with-wiki --with-device --model-name cc-wiki-device --device-iterations 10
 > ```
 >
-> 想**只看 prompt 不跑 agent**: `python scripts/dump_prompt.py --ops sigmoid --with-wiki --with-device --device-iterations 10` → 写到仓根 `prompt_test.md` (见第 11 节)。
+> 想**只看 prompt 不跑 agent**: `python tools/dump_prompt.py --ops sigmoid --with-wiki --with-device --device-iterations 10` → 写到仓根 `prompt_test.md` (见第 11 节)。
 
 ---
 
@@ -229,10 +229,10 @@ progress_path= str((out_dir / f"{op}.progress.md").resolve())   # 仅 progress_o
 
 ## 11. 调测脚本 dump_prompt.py (不跑 agent)
 
-`scripts/dump_prompt.py` 给定 cpk-gen-claude 风格命令, **只拼 prompt 文本写到 `prompt_test.md`, 不导入 SDK、不连评测、不跑 agent**:
+`tools/dump_prompt.py` 给定 cpk-gen-claude 风格命令, **只拼 prompt 文本写到 `prompt_test.md`, 不导入 SDK、不连评测、不跑 agent**:
 
 ```bash
-python scripts/dump_prompt.py --ops sigmoid --with-wiki --with-device --device-iterations 10
+python tools/dump_prompt.py --ops sigmoid --with-wiki --with-device --device-iterations 10
 # 无关参数 (如 --model-name) 会被自动忽略
 ```
 

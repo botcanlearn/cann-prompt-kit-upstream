@@ -15,16 +15,16 @@
 
 示例:
     # cc backend (默认): 等价 run_eval.sh 的 BACKEND=cc (wiki+device+progress 全开)
-    python scripts/dump_prompt.py --ops sigmoid
-    python scripts/dump_prompt.py --ops sigmoid --device-iterations 10   # 调上板次数
-    python scripts/dump_prompt.py --ops sigmoid --no-device              # 只看 wiki, 不要 device 段
+    python tools/dump_prompt.py --ops sigmoid
+    python tools/dump_prompt.py --ops sigmoid --device-iterations 10   # 调上板次数
+    python tools/dump_prompt.py --ops sigmoid --no-device              # 只看 wiki, 不要 device 段
     # openai backend: 等价 run_eval.sh 的 BACKEND=openai (单轮, 啥都不带)
-    python scripts/dump_prompt.py --backend openai --ops sigmoid
+    python tools/dump_prompt.py --backend openai --ops sigmoid
     # MultiKernelBench: 验证 6 块注册算子 prompt
-    python scripts/dump_prompt.py --ops matmul_with_transposed_b        # MKB 算子
-    python scripts/dump_prompt.py --ops sigmoid_mkb                      # MKB 同名算子 (别名)
-    python scripts/dump_prompt.py --mkb-category fuse                    # 整个 category
-    python scripts/dump_prompt.py --ops-yaml prompts/ops/multikernelbench/selected_ops.yaml
+    python tools/dump_prompt.py --ops matmul_with_transposed_b        # MKB 算子
+    python tools/dump_prompt.py --ops sigmoid_mkb                      # MKB 同名算子 (别名)
+    python tools/dump_prompt.py --mkb-category fuse                    # 整个 category
+    python tools/dump_prompt.py --ops-yaml prompts/ops/multikernelbench/selected_ops.yaml
 
 默认输出: cc → prompt_test.md ; openai → prompt_test.openai.md (避免互相覆盖; 可 --out 覆盖)。
 本脚本只调 build_prompt 拼文本, **不导入 SDK / 不连服务 / 不跑 agent**。
