@@ -311,15 +311,16 @@ def _summarize_debug_result(result: dict) -> str:
         verdict = result.get("verdict", "unknown")
         summary = result.get("summary", "")
         parts.append(f"verdict={verdict}" + (f": {summary}" if summary else ""))
-        for f in (result.get("findings") or [])[:5]:
+        for f in (result.get("findings") or [])[:6]:
             if not isinstance(f, dict):
                 continue
-            seg = f"- [{f.get('type', '?')}] {f.get('hint', '')}".rstrip()
+            parts.append(f"- [{f.get('type', '?')}] {f.get('hint', '')}".rstrip())
+            # 把全部 evidence 行 (含 backtrace #0 file:line 这类定位帧) 都带上,
+            # 不能只取 ev[0] —— memcheck/coredump 的崩溃位置常在第 2+ 行。
             ev = f.get("evidence")
-            if ev:
-                first = ev[0] if isinstance(ev, list) and ev else str(ev)
-                seg += f"  (e.g. {str(first)[:120]})"
-            parts.append(seg)
+            ev_lines = ev if isinstance(ev, list) else ([ev] if ev else [])
+            for e in ev_lines[:5]:
+                parts.append(f"    {str(e)[:200]}")
         # error 上下文 (服务端以 "error" 为锚取上下各 10 行拼接); debug 诊断的主体信息
         ec = result.get("error_context")
         if ec:
