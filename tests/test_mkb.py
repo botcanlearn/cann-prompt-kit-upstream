@@ -177,6 +177,34 @@ def test_sdk_render_kernel_text_both_specs():
     assert "model_src = " in mkb_txt
 
 
+def test_sdk_render_kernel_text_exec_roundtrip_byte_identical():
+    """eval-web 端用 exec() 抽变量, 渲染的 .txt 必须让源码 byte-identical 还原。
+
+    回归: plugin 的 m.def 里 `inputLayout=\\"BSND\\"` (C++ 源含反斜杠) 曾被普通三引号 +
+    exec 反转义成裸引号 → compile_fail。这里覆盖各类会被 exec 误伤的转义序列。
+    """
+    from cann_prompt_kit.adapters.claude_sdk import (
+        render_kernel_text, CANN_BENCH_SDK_SPEC,
+    )
+    # 真实踩雷的那行 + 其它易被反转义的序列: \" \n \t \\ \0, 以及定界符 ''' """
+    nasty = {
+        "kernel_src": 'printf("a\\tb\\n");\nint x = 1; // back\\\\slash',
+        "launch_h_src": '#define Q "a\\"b"\nchar c = \'\\0\';',
+        "plugin_src": (
+            'm.def("sparse_flash_attention(... str inputLayout=\\"BSND\\", '
+            'bool is_causal=False) -> Tensor y");'
+        ),
+        "cmake_src": "set(X '''triple''' \"\"\"double\"\"\")",
+    }
+    txt = render_kernel_text(nasty, spec=CANN_BENCH_SDK_SPEC)
+    ns: dict = {}
+    exec(compile(txt, "<rendered.txt>", "exec"), ns, ns)   # 复刻 eval-web parse_txt
+    for name, original in nasty.items():
+        assert ns[name] == original, (
+            f"{name} 经 exec 往返后被改写:\n  期望 {original!r}\n  实得 {ns[name]!r}"
+        )
+
+
 def test_mkb_directives_no_cann_bench_tool_leak():
     """MKB device_loop / progress_log directive 不能再提 submit_kernel_4string 或 '4 个字段'。"""
     from cann_prompt_kit.prompt.loader import load_md

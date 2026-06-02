@@ -481,10 +481,18 @@ async def run_generation(
 
 def render_kernel_text(fields: dict[str, str], *,
                        spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> str:
-    """spec.fields 渲染成 `<name> = '''...'''` 形式的 .txt (cann-eval-web 提交体)。"""
+    """spec.fields 渲染成 `<name> = '''...'''` 形式的 .txt (cann-eval-web 提交体)。
+
+    cann-eval-web 端用 `exec()` 解析这段 .txt 抽变量, 所以 body 必须 byte-identical
+    地穿过一次 Python 字符串字面量。普通三引号会被 exec **反转义一层**: C++ 源里的
+    `\\"` / `\\n` / `\\t` / `\\\\` 会被还原成 `"` / 换行 / 制表 / `\\` —— 实测把 plugin 的
+    `m.def("... inputLayout=\\"BSND\\" ...")` 吃成裸引号, 导致 compile_fail。
+    故先把每个反斜杠 double (`\\` -> `\\\\`), exec 反转义后正好还原; 再处理三引号定界符
+    冲突 (此时 body 里已无"裸"反斜杠误伤之虞)。
+    """
     parts: list[str] = []
     for name in spec.fields:
-        body = fields[name]
+        body = fields[name].replace("\\", "\\\\")   # 先 double 反斜杠, 抵消 exec 的反转义
         if "'''" not in body:
             quote = "'''"
         elif '"""' not in body:
