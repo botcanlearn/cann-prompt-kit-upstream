@@ -320,6 +320,10 @@ def _summarize_debug_result(result: dict) -> str:
                 first = ev[0] if isinstance(ev, list) and ev else str(ev)
                 seg += f"  (e.g. {str(first)[:120]})"
             parts.append(seg)
+        # error 上下文 (服务端以 "error" 为锚取上下各 10 行拼接); debug 诊断的主体信息
+        ec = result.get("error_context")
+        if ec:
+            parts.append("\n相关日志 (error 命中行 ±10):\n" + str(ec))
     except Exception as e:  # noqa: BLE001 — 摘要异常不该 break debug_kernel
         parts.append(f"(debug summary error: {type(e).__name__}: {e})")
     return "\n".join(parts) or "(no debug detail)"
