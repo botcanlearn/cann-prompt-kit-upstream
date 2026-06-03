@@ -122,6 +122,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          include_optional: bool, extra_prompts: list[str],
                          with_device: bool, max_device_iters: int,
                          with_debug: bool = False, max_debug_iters: int = 0,
+                         with_self_narration: bool = False,
                          with_progress: bool = False,
                          progress_path: str | None = None,
                          example: str = DEFAULT_EXAMPLE,
@@ -147,6 +148,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         max_device_iters=max_device_iters,
         with_debug=with_debug,
         max_debug_iters=max_debug_iters,
+        with_self_narration=with_self_narration,
         with_progress=with_progress,
         progress_path=progress_path,
         example=example,
@@ -411,6 +413,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
         max_device_iters=args.device_iterations,
         with_debug=args.with_debug,
         max_debug_iters=args.debug_iterations,
+        with_self_narration=args.with_self_narration,
         with_progress=progress_on,
         progress_path=progress_path,
         example=args.example,
@@ -555,6 +558,12 @@ def main() -> None:
                         help="debug_kernel 上限次数 (--with-debug 时), 默认 3")
     parser.add_argument("--debug-eval-timeout", type=float, default=1800.0,
                         help="单次 debug_kernel 等待诊断完成超时秒, 默认 1800 (30 分钟)")
+    parser.add_argument("--with-self-narration", action="store_true",
+                        help="启用强制 Agent 自述: 在 wiki_search 前后 / wiki_get_page 后 / "
+                             "try_kernel 后 4 个时间点要求 agent 输出固定格式的结构化 "
+                             "'### Agent 自述 [<stage>]' 块 (含 verbatim 实证引用), "
+                             "供下游人类审阅 + analyzer 解析。默认关。"
+                             "注意: 与 KB on/off 正交, 跑 4 条件对照实验时显式控制。")
     parser.add_argument("--cann-bench-2string", action="store_true",
                         help="cann-bench 2-string 模式: 模型只交 kernel_src + plugin_src, "
                              "launch_h/cmake 由评测端自动生成 (仅 cann_bench 算子生效, mkb 忽略)。默认关 (4-string)。")
@@ -657,6 +666,7 @@ def main() -> None:
     print(_row("Isolation", _iso_desc))
     print(_row("Device", device))
     print(_row("Debug", f"ON · max_iters={args.debug_iterations}" if args.with_debug else "OFF"))
+    print(_row("Self-narration", "ON (4-stage forced reflection)" if args.with_self_narration else "OFF"))
     print(_row("2-string", "ON (cann_bench 只交 kernel+plugin)" if args.cann_bench_2string else "OFF (4-string)"))
     print(_row("Optional", optional))
     print(_BAR)

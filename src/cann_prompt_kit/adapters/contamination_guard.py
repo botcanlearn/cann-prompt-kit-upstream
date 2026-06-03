@@ -80,6 +80,16 @@ def _hits(s: str) -> str | None:
     return None
 
 
+# 放行例外: cann-ask 的 wiki 工具 (wiki_get_page / wiki_search) 返回过大时,
+# Claude Code 会把全文转存到 <session>/tool-results/mcp-cann-wiki-*.txt 并让
+# agent 自己分块读。这是 agent 本次对话自己产生的 KB 内容 (合法, 非跨 run 污染),
+# 但路径在 /root/.claude/projects/ 下会被 allowlist + denylist 双重拦死。
+# 这条例外只放行这种 wiki 转存文件, 其它 tool-results / projects 内容仍全拦。
+# 信号键: 路径尾部 `/tool-results/mcp-cann-wiki-<...>.txt` —— 项目内/兄弟项目
+# 不可能出现这个组合, 不会误放。
+_ALLOW_EXCEPTION_RE = re.compile(r"/tool-results/mcp-cann-wiki-[^/]*\.txt$")
+
+
 # ----------------------------------------------------------------------------
 # Path token extraction & resolution
 # ----------------------------------------------------------------------------
@@ -201,8 +211,17 @@ def build_guard(
         for raw in _extract_path_tokens(name, args):
             if not raw:
                 continue
+            resolved = _resolve_path(raw, repo_root)
+            # 放行例外优先于一切检查: cann-ask wiki 转存文件直接允许 (strict/loose 共享)
+            if _ALLOW_EXCEPTION_RE.search(resolved):
+                _audit({
+                    "ts": time.time(), "tool": name, "mode": mode_tag,
+                    "raw_path": raw, "resolved": resolved,
+                    "stage": "allow-exception",
+                    "reason": "cann-ask wiki tool-results dump",
+                })
+                continue
             if strict:
-                resolved = _resolve_path(raw, repo_root)
                 # Step 1: allowlist
                 if not _under_allowed(resolved, allow_prefixes):
                     _audit({

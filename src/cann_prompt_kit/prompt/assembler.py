@@ -138,6 +138,7 @@ def build_workflow_chapter(
     with_debug: bool = False,
     max_debug_iters: int = 0,
     two_string: bool = False,
+    with_self_narration: bool = False,
     fixed_prefix: str = "fixed/cann_bench",
 ) -> str:
     """组装 `# WORKFLOW 工作流` 章节. 仅当 with_wiki 或 with_device 时非空.
@@ -148,7 +149,7 @@ def build_workflow_chapter(
         ## 知识库使用的注意事项        (with_wiki 时, 合并 wiki preamble + suffix)
         ## Device测试代码的注意事项      (with_device 时, device_loop 段)
     """
-    if not (with_wiki or with_device or with_debug):
+    if not (with_wiki or with_device or with_debug or with_self_narration):
         return ""
 
     if with_device and with_wiki:
@@ -206,6 +207,10 @@ def build_workflow_chapter(
         except (FileNotFoundError, OSError):
             pass
 
+    if with_self_narration:
+        sn_md = load_md(f"{fixed_prefix}/directives/self_narration").strip()
+        parts += ["", "## 强制 Agent 自述", "", sn_md]
+
     return "\n".join(parts)
 
 
@@ -221,6 +226,7 @@ def build_prompt(
     max_device_iters: int = 0,
     with_debug: bool = False,
     max_debug_iters: int = 0,
+    with_self_narration: bool = False,
     with_progress: bool = False,
     progress_path: str | None = None,
     example: str = DEFAULT_EXAMPLE,
@@ -259,6 +265,7 @@ def build_prompt(
             max_device_iters=max_device_iters,
             with_debug=with_debug,
             max_debug_iters=max_debug_iters,
+            with_self_narration=with_self_narration,
             with_progress=with_progress,
             progress_path=progress_path,
         )
@@ -281,6 +288,7 @@ def build_prompt(
         with_debug=with_debug,
         max_debug_iters=max_debug_iters,
         two_string=two_string,
+        with_self_narration=with_self_narration,
     )
 
     # # 附加任务 = wiki 复盘 (progress_log) + 用户自定义 optional 块; 任一非空才出现.
@@ -366,6 +374,7 @@ def _build_prompt_mkb(
     max_device_iters: int = 0,
     with_debug: bool = False,
     max_debug_iters: int = 0,
+    with_self_narration: bool = False,
     with_progress: bool = False,
     progress_path: str | None = None,
 ) -> str:
@@ -396,6 +405,7 @@ def _build_prompt_mkb(
         max_device_iters=max_device_iters,
         with_debug=with_debug,
         max_debug_iters=max_debug_iters,
+        with_self_narration=with_self_narration,
         fixed_prefix=fixed_prefix,
     )
 
