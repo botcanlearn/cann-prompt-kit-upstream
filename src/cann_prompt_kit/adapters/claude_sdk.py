@@ -379,6 +379,8 @@ async def run_generation(
     save_tries: bool = True,
     isolation: bool = True,
     guard_log_path: str | None = None,
+    strict_paths: bool = True,
+    allow_agent_tool: bool = False,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
@@ -388,10 +390,16 @@ async def run_generation(
     stall_timeout: 单条 SDK stream 消息间最大允许间隔, 默认 900s. 超时视为死锁
         (典型 try_kernel ≈ 660s + 思考间隔, 900s 留一定 margin). 触发后整轮 abort
         并写 metric.error='stalled: ...'.
-    isolation=True (默认) 在 SDK 端挂一个 PreToolUse hook, 拦 agent 对污染源 (上一轮
-        sessions-*/、output/、analysis/、.git、prompts/、src/、scripts/、tools/ 等) 的 Read/
-        Bash/Grep/Glob 访问, 保证 A/B 对照不互相串。每条拦截会追加到 guard_log_path
-        (若提供) 的 JSONL 审计文件。详见 adapters/contamination_guard.py。
+    isolation=True (默认) 时在 SDK 端开启三层 A/B 隔离:
+      (1) PreToolUse hook 拦 Read/Bash/Grep/Glob 的路径访问;
+      (2) `disallowed_tools` 默认包含 Agent / WebFetch / WebSearch (堵 sub-agent
+          逃逸路径 + 网络抓参考码);
+      (3) /tmp/<op>* 跑前清理 (由调用方在 generate_one 里做)。
+    strict_paths=True (默认) 时 hook 走 "白名单(只允许项目根) + 黑名单(项目内污染子目录)"
+        的合体策略; False 时退到旧黑名单 (--no-strict-paths)。
+    allow_agent_tool=True 时从 disallowed_tools 中移除 "Agent" (默认禁; 因为 sub-agent
+        不继承父进程 hook, 是污染源逃逸通道)。
+    所有 hook 拦截会以 JSONL 形式追加到 guard_log_path。
     """
     capture: dict[str, Any] = {}
     server = _make_kernel_server(capture,
@@ -413,13 +421,25 @@ async def run_generation(
 
     hooks_arg = None
     guard_close: Callable[[], None] = lambda: None
+    disallowed_tools: list[str] = []
     if isolation:
         from cann_prompt_kit.adapters.contamination_guard import build_guard
-        hooks_arg, guard_close = build_guard(guard_log_path)
+        hooks_arg, guard_close = build_guard(
+            guard_log_path, cwd=cwd or "/", strict=strict_paths,
+        )
+        # Default-deny network tools (agent has no legit reason to web-search refs).
+        disallowed_tools = ["WebFetch", "WebSearch"]
+        # Sub-agent escape hatch: claude-agent-sdk 0.1.71's `AgentDefinition` has
+        # no `hooks` field — sub-agents launched via the `Agent` tool run in a
+        # separate CLI subprocess that does NOT inherit this options.hooks. So
+        # default-deny Agent; only re-enable via --allow-agent-tool.
+        if not allow_agent_tool:
+            disallowed_tools.insert(0, "Agent")
 
     options = ClaudeAgentOptions(
         cwd=cwd,
         allowed_tools=allowed_tools,
+        disallowed_tools=disallowed_tools,
         mcp_servers={"kernel": server},
         permission_mode="bypassPermissions",
         setting_sources=["project"] if enable_skills else [],

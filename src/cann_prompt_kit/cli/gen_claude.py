@@ -250,14 +250,20 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        sdk_retries: int = 1,
                        save_tries: bool = True,
                        isolation: bool = True,
+                       strict_paths: bool = True,
+                       allow_agent_tool: bool = False,
                        spec: BenchSDKSpec = CANN_BENCH_SDK_SPEC) -> dict:
     """生成单算子, 返回一条 result record (供汇总表用)。
 
     isolation=True (默认) 时:
       (a) 跑前清 /tmp 下与本 op 同名前缀的残留 (上次 run 的 scratch);
-      (b) SDK 端挂 PreToolUse contamination guard, 拦 read 类工具对污染源 (sessions-/
-          output/ / analysis/ / .git / prompts/ / src/ / scripts/ / tools/ / 用户级 .claude/
-          projects/) 的访问; 每条拦截落到 <out_dir>/<op>.guard.log。
+      (b) SDK PreToolUse hook 拦 Read/Bash/Grep/Glob 的路径访问;
+      (c) `disallowed_tools` 默认含 Agent / WebFetch / WebSearch (堵 sub-agent
+          逃逸路径 + 网络抓参考码);
+      (d) 拦截落到 <out_dir>/<op>.guard.log。
+    strict_paths=True (默认): hook 走"白名单(只项目根) + 黑名单(项目内污染子目录)"合体策略。
+        False: 走旧黑名单 (--no-strict-paths)。
+    allow_agent_tool=True 时移除 Agent 工具的禁用 (--allow-agent-tool)。
     """
     rec: dict = {"op": op, "card": card, "status": "ERR"}
     out_path = out_dir / f"{op}.txt"
@@ -289,7 +295,12 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         feats.append(f"上板≤{max_device_iters}轮")
     if with_progress:
         feats.append("progress")
-    feats.append("isolated" if isolation else "NO-isolation")
+    if isolation:
+        iso_bits = ["strict-paths" if strict_paths else "loose-paths",
+                    "Agent-allowed" if allow_agent_tool else "Agent-blocked"]
+        feats.append("isolated[" + ",".join(iso_bits) + "]")
+    else:
+        feats.append("NO-isolation")
     print(f"  {_GLYPH['START']} [{_tag(card, op)}] 启动 · {' · '.join(feats)}")
     start = time.time()
     # stall_timeout=0 表示关闭看门狗 (退化成只有 wall-clock timeout)
@@ -314,6 +325,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             save_tries=save_tries,
             isolation=isolation,
             guard_log_path=guard_log_path,
+            strict_paths=strict_paths,
+            allow_agent_tool=allow_agent_tool,
         )
         attempt += 1
         append_metric(out_dir, result)  # 每次尝试都记一条 (崩溃那次的 cost 也算进去)
@@ -430,6 +443,8 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               sdk_retries=args.sdk_retries,
                               save_tries=args.save_tries,
                               isolation=not args.no_isolation,
+                              strict_paths=not args.no_strict_paths,
+                              allow_agent_tool=args.allow_agent_tool,
                               spec=spec)
 
 
@@ -511,8 +526,18 @@ def main() -> None:
                         help="关闭 SDK 端 A/B 污染隔离 (默认开). 隔离包含: (a) 每个算子启动前清 "
                              "/tmp 下同名前缀残留; (b) SDK PreToolUse hook 拦 agent 对 sessions-/"
                              "output//analysis//.git/prompts//src//scripts//tools/ 等的 Read/Bash/Grep/"
-                             "Glob 访问, 每条拦截写到 <out_dir>/<op>.guard.log. "
-                             "**仅用于排查 hook 误伤场景**, A/B 对照实验请保持开启。")
+                             "Glob 访问, 每条拦截写到 <out_dir>/<op>.guard.log; (c) `disallowed_tools` "
+                             "默认含 Agent/WebFetch/WebSearch. **仅用于排查 hook 误伤场景**.")
+    parser.add_argument("--allow-agent-tool", action="store_true",
+                        help="允许 agent 使用 Agent 工具 spawn sub-agent (默认禁). "
+                             "claude-agent-sdk 0.1.71 的 sub-agent **不继承父进程 hook**, "
+                             "所以 Agent 工具是绕过 contamination guard 的逃逸通道——上一版黑名单 "
+                             "harness 实跑里 agent 正是通过它扒到了兄弟项目 (torchtitan-npu / "
+                             "AscendC-Kernel-Wiki) 的参考源码。仅排查时再开。")
+    parser.add_argument("--no-strict-paths", action="store_true",
+                        help="把 hook 的路径策略从 '白名单(只项目根) + 黑名单(项目内污染子目录)' "
+                             "退化到旧的 '只查黑名单' 模式。"
+                             "旧模式对 /data2/.../torchtitan-npu/ 这种兄弟项目无防御, 仅排查时用。")
     parser.add_argument("--force", action="store_true",
                         help="覆盖已存在的 <op>.txt (默认 skip)")
     parser.add_argument("--no-optional", action="store_true",
@@ -623,7 +648,13 @@ def main() -> None:
     print(_row("Runs", str(args.runs)))
     print(_row("Timeout", f"{args.timeout}s  (stall watchdog {stall})"))
     print(_row("Wiki", wiki))
-    print(_row("Isolation", "OFF (A/B 污染未防护)" if args.no_isolation else "ON (/tmp 清理 + SDK PreToolUse hook)"))
+    if args.no_isolation:
+        _iso_desc = "OFF (A/B 污染未防护)"
+    else:
+        _iso_path = "loose-paths (only deny)" if args.no_strict_paths else "strict-paths (allow=project + deny=output/sessions/...)"
+        _iso_agent = "Agent-allowed" if args.allow_agent_tool else "Agent-blocked"
+        _iso_desc = f"ON | {_iso_path} | tools-blocked={'WebFetch,WebSearch' if args.allow_agent_tool else 'Agent,WebFetch,WebSearch'} | {_iso_agent}"
+    print(_row("Isolation", _iso_desc))
     print(_row("Device", device))
     print(_row("Debug", f"ON · max_iters={args.debug_iterations}" if args.with_debug else "OFF"))
     print(_row("2-string", "ON (cann_bench 只交 kernel+plugin)" if args.cann_bench_2string else "OFF (4-string)"))

@@ -163,7 +163,6 @@ _RICH_TOOLS = {
 }
 
 # Minimum chars for an assistant text segment to appear as its own node.
-_LARGE_TEXT_MIN_CHARS = 80
 
 
 @dataclass
@@ -340,19 +339,10 @@ def build_nodes(events: list[RawEvent]) -> list[Node]:
 
         if ev.role == "assistant" and ev.kind == "text":
             stripped = ev.text.strip()
-            if len(stripped) >= _LARGE_TEXT_MIN_CHARS:
+            if stripped:
                 nodes.append(
                     Node(
                         kind="assistant_text", title="Agent",
-                        summary=_first_line(stripped, 140),
-                        details={"text": ev.text},
-                    )
-                )
-            else:
-                # short utterance — still preserve as small node so coverage stays complete
-                nodes.append(
-                    Node(
-                        kind="assistant_text_small", title="Agent",
                         summary=_first_line(stripped, 140),
                         details={"text": ev.text},
                     )
@@ -513,10 +503,11 @@ html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFo
 .topbar h1 { margin: 0; font-size: 16px; font-weight: 600; }
 .topbar .controls button { background: #374151; color: #fff; border: 1px solid #4b5563; border-radius: 4px; padding: 4px 10px; margin-left: 8px; cursor: pointer; font-size: 12px; }
 .topbar .controls button:hover { background: #4b5563; }
-.legend { background: #fff; padding: 8px 18px; border-bottom: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; }
+.legend { background: #fff; padding: 8px 18px; border-bottom: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; position: sticky; top: 42px; z-index: 60; white-space: nowrap; overflow-x: auto; }
 .legend span { display: inline-block; margin-right: 14px; }
 .legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
-.col-header { background: #fff; padding: 10px 14px; font-weight: 600; border-bottom: 2px solid #d1d5db; position: sticky; top: 42px; z-index: 50; min-width: 0; }
+.legend .kind-filter label.all-toggle { font-weight: 600; color: #1f2937; margin-right: 12px; padding-right: 10px; border-right: 1px solid #e5e7eb; }
+.col-header { background: #fff; padding: 10px 14px; font-weight: 600; border-bottom: 2px solid #d1d5db; position: sticky; top: 78px; z-index: 50; min-width: 0; }
 .cell { background: #fff; padding: 0; border-bottom: 1px solid #e5e7eb; min-width: 0; overflow: hidden; }
 .cell.empty { background: #fafafa; padding: 8px; font-style: italic; color: #9ca3af; font-size: 12px; text-align: center; }
 .sync-row .cell { background: #fff7ed; border-top: 2px solid #fb923c; border-bottom: 2px solid #fb923c; padding: 0; }
@@ -525,9 +516,8 @@ html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFo
 .node-wiki_get_page { border-left-color: #6366f1; }
 .node-write { border-left-color: #14b8a6; }
 .node-edit { border-left-color: #0ea5e9; }
-.node-assistant_text { border-left-color: #94a3b8; }
-.node-assistant_text_small { border-left-color: #d1d5db; opacity: 0.85; }
-.node-assistant_text_small .node-summary { color: #6b7280; font-size: 12px; }
+.node-assistant_text { border-left-color: #f59e0b; background: #fefce8; }
+.node-assistant_text .node-title { color: #92400e; }
 .node-try_kernel { border-left-color: #f97316; background: #fffbeb; }
 .node-submit_kernel { border-left-color: #ef4444; background: #fef2f2; }
 .node-initial_task { border-left-color: #8b5cf6; }
@@ -564,6 +554,22 @@ pre.text { background: #f3f4f6; padding: 10px 12px; border-radius: 4px; white-sp
 .score-pill.full { background: #bbf7d0; color: #14532d; }
 .muted { color: #6b7280; font-size: 12px; }
 .sync-marker { font-size: 11px; color: #c2410c; font-weight: 600; padding: 4px 10px; background: #ffedd5; border-bottom: 1px solid #fdba74; }
+/* JSON-tree renderer: structured browsable view for parsed JSON, with inline
+   details drawers for long string values. */
+.json-tree { background: #0b1220; color: #e2e8f0; padding: 10px 12px; border-radius: 4px; font-family: 'SFMono-Regular','Consolas','Liberation Mono','Menlo',monospace; font-size: 12px; line-height: 1.6; max-height: 600px; overflow: auto; max-width: 100%; min-width: 0; white-space: normal; word-break: normal; }
+.json-tree .json-key    { color: #93c5fd; }
+.json-tree .json-str    { color: #fde68a; }
+.json-tree .json-num    { color: #c4b5fd; }
+.json-tree .json-bool   { color: #f0abfc; }
+.json-tree .json-null   { color: #94a3b8; }
+.json-tree .json-bracket{ color: #f9a8d4; }
+.json-tree .json-meta   { color: #94a3b8; font-size: 11px; font-style: italic; }
+.json-tree details.long-str { display: inline; }
+.json-tree details.long-str > summary { display: inline; cursor: pointer; list-style: none; }
+.json-tree details.long-str > summary::-webkit-details-marker { display: none; }
+.json-tree details.long-str > summary::before { content: '▶ '; color: #94a3b8; font-size: 10px; }
+.json-tree details.long-str[open] > summary::before { content: '▼ '; }
+.json-tree details.long-str > .long-str-body { display: block; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; margin: 6px 0 6px 1.5em; padding: 8px 12px; background: #1e293b; color: #e2e8f0; border-left: 2px solid #fb923c; border-radius: 0 4px 4px 0; max-height: 400px; overflow-y: auto; font-size: 12px; line-height: 1.5; }
 """
 
 CSS_TWO_COLUMN = r"""
@@ -597,13 +603,25 @@ function showDiff(btn, paneId) {
 function expandAll() { document.querySelectorAll('.node').forEach(function(n){ n.classList.add('expanded'); var b=n.querySelector('.node-toggle'); if(b)b.textContent='−'; }); }
 function collapseAll() { document.querySelectorAll('.node').forEach(function(n){ n.classList.remove('expanded'); var b=n.querySelector('.node-toggle'); if(b)b.textContent='+'; }); }
 function filterKinds() {
-  var checks = document.querySelectorAll('.kind-filter input[type=checkbox]');
+  var checks = document.querySelectorAll('.kind-filter input[type=checkbox][data-kind]');
   var hidden = new Set();
   checks.forEach(function(c){ if(!c.checked) hidden.add(c.dataset.kind); });
   document.querySelectorAll('.node').forEach(function(n){
     var k = (n.className.match(/node-([a-z_]+)/) || [])[1];
     n.style.display = hidden.has(k) ? 'none' : '';
   });
+  // sync the all-toggle to reflect actual state (all on → all checked; otherwise unchecked)
+  var allBox = document.querySelector('.kind-filter input[type=checkbox][data-all]');
+  if (allBox) {
+    var allChecked = Array.prototype.every.call(checks, function(c){ return c.checked; });
+    allBox.checked = allChecked;
+  }
+}
+function toggleAllKinds(allCheckbox) {
+  document.querySelectorAll('.kind-filter input[type=checkbox][data-kind]').forEach(function(c){
+    c.checked = allCheckbox.checked;
+  });
+  filterKinds();
 }
 document.addEventListener('click', function(e){
   var hdr = e.target.closest('.node-header');
@@ -637,6 +655,116 @@ def _pretty_maybe_json(raw: str) -> tuple[str, bool]:
         return json.dumps(json.loads(raw), indent=2, ensure_ascii=False), True
     except (json.JSONDecodeError, ValueError):
         return raw, False
+
+
+# ============================================================
+# JSON-tree HTML renderer (replaces <pre class="code json"> for parsed JSON).
+#
+# Walks the parsed value recursively and emits HTML. Long strings
+# (> long_threshold chars OR containing newlines) become inline <details>
+# whose body is wrapped with white-space:pre-wrap so embedded \n render as
+# real line breaks — vastly more readable for wiki content (summary,
+# ai_suggestion, etc.).
+# ============================================================
+
+_JSON_LONG_THRESHOLD = 30  # chars; strings longer than this OR with '\n' collapse
+
+
+def _render_json_html(obj: Any, *, indent: int = 0,
+                      long_threshold: int = _JSON_LONG_THRESHOLD) -> str:
+    """Render a parsed JSON value as HTML with inline <details> for long strings.
+
+    Container should be `<div class="json-tree">…</div>`. The JSON structure
+    (indent, keys, brackets) is preserved; only long strings get a click-to-
+    expand drawer. All user content goes through esc().
+    """
+    # bool BEFORE int — bool is a subclass of int in Python.
+    if obj is None:
+        return '<span class="json-null">null</span>'
+    if isinstance(obj, bool):
+        return f'<span class="json-bool">{"true" if obj else "false"}</span>'
+    if isinstance(obj, (int, float)):
+        return f'<span class="json-num">{esc(json.dumps(obj))}</span>'
+    if isinstance(obj, str):
+        return _render_json_string(obj, long_threshold)
+    if isinstance(obj, list):
+        return _render_json_list(obj, indent, long_threshold)
+    if isinstance(obj, dict):
+        return _render_json_dict(obj, indent, long_threshold)
+    # Unknown type: best-effort stringification.
+    return f'<span class="json-other">{esc(repr(obj))}</span>'
+
+
+def _render_json_string(s: str, long_threshold: int) -> str:
+    is_long = len(s) > long_threshold or "\n" in s
+    if not is_long:
+        return f'<span class="json-str">"{esc(s)}"</span>'
+    preview = _first_line(s, 60) or "(empty / whitespace)"
+    return (
+        '<details class="long-str">'
+        f'<summary><span class="json-str">"{esc(preview)}"</span>'
+        f'<span class="json-meta"> ({len(s)} chars)</span></summary>'
+        f'<div class="long-str-body">{esc(s)}</div>'
+        '</details>'
+    )
+
+
+def _render_json_list(lst: list, indent: int, long_threshold: int) -> str:
+    if not lst:
+        return '<span class="json-bracket">[]</span>'
+    inner_sp = "&nbsp;" * ((indent + 1) * 2)
+    outer_sp = "&nbsp;" * (indent * 2)
+    items = []
+    for v in lst:
+        items.append(
+            f'{inner_sp}'
+            f'{_render_json_html(v, indent=indent + 1, long_threshold=long_threshold)}'
+        )
+    return (
+        '<span class="json-bracket">[</span><br>'
+        + ',<br>'.join(items)
+        + f'<br>{outer_sp}<span class="json-bracket">]</span>'
+    )
+
+
+def _render_json_dict(d: dict, indent: int, long_threshold: int) -> str:
+    if not d:
+        return '<span class="json-bracket">{}</span>'
+    inner_sp = "&nbsp;" * ((indent + 1) * 2)
+    outer_sp = "&nbsp;" * (indent * 2)
+    items = []
+    for k, v in d.items():
+        key_html = f'<span class="json-key">"{esc(str(k))}"</span>'
+        val_html = _render_json_html(v, indent=indent + 1, long_threshold=long_threshold)
+        items.append(f'{inner_sp}{key_html}: {val_html}')
+    return (
+        '<span class="json-bracket">{</span><br>'
+        + ',<br>'.join(items)
+        + f'<br>{outer_sp}<span class="json-bracket">}}</span>'
+    )
+
+
+def _render_json_or_text_block(parsed: Any, raw: str) -> str:
+    """Render either a JSON tree (if `parsed` is non-None, OR `raw` parses as
+    JSON) or a plain-text <pre>. The single entry point used by _render_node_details
+    for any tool input/result that might-or-might-not be JSON.
+
+    Replaces the old _pretty_json + _pretty_maybe_json + <pre> pipeline:
+    that one stringified JSON via json.dumps and stuffed it in <pre>, hiding
+    long string values behind 5000-char unbroken lines. This one walks the
+    parsed value and emits structured HTML with inline <details> for long
+    strings (see _render_json_html).
+    """
+    if parsed is not None:
+        return f'<div class="json-tree">{_render_json_html(parsed)}</div>'
+    if raw:
+        stripped = raw.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                return f'<div class="json-tree">{_render_json_html(json.loads(raw))}</div>'
+            except (json.JSONDecodeError, ValueError):
+                pass
+    return f'<pre class="text">{esc(raw)}</pre>'
 
 
 def _render_diff(diff_text: str) -> str:
@@ -708,17 +836,14 @@ def _render_node_details(node: Node, side: str, idx: int) -> str:
         out.append('<div class="label">User-role text (system-reminder or mid-conversation injection)</div>')
         out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
 
-    elif kind in ("assistant_text", "assistant_text_small"):
+    elif kind == "assistant_text":
         out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
 
     elif kind in ("wiki_search", "wiki_get_page"):
-        pretty_in = _pretty_json(d.get("input_json"), d.get("input_raw", ""))
         out.append('<div class="label">Input</div>')
-        out.append(f'<pre class="code json">{esc(pretty_in)}</pre>')
-        result_raw = d.get("result_raw", "")
-        pretty_res, _ = _pretty_maybe_json(result_raw)
+        out.append(_render_json_or_text_block(d.get("input_json"), d.get("input_raw", "")))
         out.append('<div class="label">Result</div>')
-        out.append(f'<pre class="code">{esc(pretty_res)}</pre>')
+        out.append(_render_json_or_text_block(None, d.get("result_raw", "")))
 
     elif kind == "write":
         out.append('<div class="label">File</div>')
@@ -740,13 +865,10 @@ def _render_node_details(node: Node, side: str, idx: int) -> str:
 
     elif kind == "generic_tool":
         out.append(f'<div class="label">Tool: {esc(d.get("tool_name", ""))}</div>')
-        pretty_in = _pretty_json(d.get("input_json"), d.get("input_raw", ""))
         out.append('<div class="label">Input</div>')
-        out.append(f'<pre class="code json">{esc(pretty_in)}</pre>')
-        result_raw = d.get("result_raw", "")
-        pretty_res, was_json = _pretty_maybe_json(result_raw)
+        out.append(_render_json_or_text_block(d.get("input_json"), d.get("input_raw", "")))
         out.append('<div class="label">Tool Result</div>')
-        out.append(f'<pre class="{"code" if was_json else "text"}">{esc(pretty_res)}</pre>')
+        out.append(_render_json_or_text_block(None, d.get("result_raw", "")))
 
     elif kind in ("try_kernel", "submit_kernel"):
         code = d.get("code") or {}
@@ -789,8 +911,7 @@ def _render_node_details(node: Node, side: str, idx: int) -> str:
             out.append(f'<pre class="text">{esc(reaction)}</pre>')
 
         out.append('<div class="label">Raw input JSON</div>')
-        pretty_raw, _ = _pretty_maybe_json(d.get("input_raw", ""))
-        out.append(f'<pre class="code json">{esc(pretty_raw)}</pre>')
+        out.append(_render_json_or_text_block(None, d.get("input_raw", "")))
 
     return "\n".join(out)
 
@@ -807,8 +928,7 @@ KIND_DOTS = [
     ("wiki_get_page", "#6366f1", "wiki_get_page"),
     ("write", "#14b8a6", "Write"),
     ("edit", "#0ea5e9", "Edit"),
-    ("assistant_text", "#94a3b8", "Agent text"),
-    ("assistant_text_small", "#d1d5db", "Agent text (small)"),
+    ("assistant_text", "#f59e0b", "Agent text"),
     ("generic_tool", "#cbd5e1", "Bash/Read/Grep/..."),
     ("initial_task", "#8b5cf6", "Task"),
     ("user_text", "#a78bfa", "User-role text"),
@@ -828,6 +948,11 @@ def render_legend_and_filter(nodes_groups: list[tuple[str, list[Node]]]) -> str:
     out = ['<div class="legend">']
     out.extend(sync_counts)
     out.append('<span class="kind-filter" style="margin-left:14px">filter:')
+    out.append(
+        '<label class="all-toggle" style="margin-left:10px;cursor:pointer">'
+        '<input type="checkbox" data-all checked onchange="toggleAllKinds(this)"> all'
+        '</label>'
+    )
     for k, color, label in KIND_DOTS:
         out.append(
             f'<label style="margin-left:10px;cursor:pointer">'

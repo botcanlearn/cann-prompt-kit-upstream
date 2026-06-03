@@ -6,72 +6,71 @@ adapters.claude_sdk.run_generation(). It does NOT touch any global Claude
 Code config (~/.claude/settings.json, .claude/settings.local.json, etc.) —
 a human running `claude` CLI directly in this project is unaffected.
 
-What it blocks: agent attempts to Read/Bash/Grep/Glob paths that would let
-it see prior-run artifacts (sessions-*, output/, analysis/, .git, prompts/,
-src/, scripts/, tools/, *.progress.md, *.try<N>.txt, prompt_test*, plus the
-user-level Claude project state under /root/.claude/projects/).
+Two modes (controlled by `strict` param to `build_guard`):
 
-What it does NOT block: Write/Edit (so agent can still write scratch files
-in /tmp), and any path not matching the substr/regex list above.
+- **strict=True (default, recommended for A/B runs)**: combined allow+deny.
+  - Allow: only paths under the project root (= `cwd` passed in).
+  - Deny: within the allow scope, still block contamination subdirs and
+    file patterns (sessions-*, output/, analysis/, .git, prompts/, src/,
+    scripts/, tools/, prompt_test*, *.progress.md, *.try<N>.txt, and the
+    Claude Code user-level state under /root/.claude/projects/).
+  - Anything outside the project root → blocked (so /tmp/, /usr/, /proc/,
+    /dev/null, sibling projects, /etc/, all denied).
+  - Bash commands: scan the command string for path tokens (both absolute
+    and `./xxx`/`../xxx`/`xxx/yyy` relative forms with a `/` separator);
+    resolve relative paths against cwd; check each against allow+deny.
 
-Audit: every blocked call is appended as a JSON line to guard_log_path,
-making it easy to see post-hoc which sensitive paths the agent tried to
-reach.
+- **strict=False (--no-strict-paths fallback)**: legacy deny-only mode.
+  Same as the prior shipped version: only the deny patterns are applied,
+  paths outside the project root are NOT blocked. Reserved for debugging
+  hook false positives.
+
+What it does NOT block in either mode: Write/Edit (so agent can still
+write scratch files anywhere it wants — the Read side is what governs
+contamination ingress).
+
+Audit log: every blocked call is appended as a JSON line to guard_log_path
+with fields {ts, tool, raw_path, resolved, stage, reason, mode}, so you
+can post-hoc see exactly which paths the agent tried to reach.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import HookMatcher
 
 
 # ----------------------------------------------------------------------------
-# Deny rules — all regex. Each pattern is left-anchored either at the start of
-# the inspected string OR after a non-identifier char (so e.g. `output/x`,
-# `cat output/x`, `/proj/output/x` all match while `myoutput/x` does NOT).
-# This is the cheapest way to cover BOTH absolute and relative path forms that
-# the agent uses in Bash commands.
+# Deny rules — all regex with non-identifier left boundary so `transcripts/`
+# does NOT match `scripts/`, `mathanalysis/` does NOT match `analysis/`, etc.
+# Applied AFTER relative-path resolution in strict mode, raw arg in loose mode.
 # ----------------------------------------------------------------------------
 
-# Word-boundary that allows path separators (/) and shell whitespace as left edge
-# but rejects identifier chars. Tighter than \b because \b would also fire
-# inside e.g. `transcripts/` (n→s) which we don't want.
 _LB = r"(?:^|[^A-Za-z0-9_])"
 _RB_FILE = r"(?:$|[^A-Za-z0-9])"
 
 _DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # project-root `sessions-*/` dumps (Claude Code session落盘)
     re.compile(rf"{_LB}sessions-"),
-    # Claude Code 用户级项目状态 (auto-memory / session jsonl) — 永远是绝对路径
     re.compile(r"/root/\.claude/projects/"),
-    # 用户手工存的轨迹 dump
     re.compile(rf"{_LB}analysis/"),
-    # git 历史 (.git 目录或 .gitignore 等). 要求 `.git` 作为一个完整 token
     re.compile(rf"{_LB}\.git{_RB_FILE}"),
-    # 上次跑的 kernel / metrics
     re.compile(rf"{_LB}output/"),
-    # prompt 装配源
     re.compile(rf"{_LB}prompts/"),
-    # 项目 Python 源码
     re.compile(rf"{_LB}src/"),
-    # 项目 scripts
     re.compile(rf"{_LB}scripts/"),
-    # 项目 tools (dump_prompt / compare_trace / view_trace / _trace_lib)
     re.compile(rf"{_LB}tools/"),
-    # dump_prompt 产物 prompt_test.md / prompt_test.openai.md
     re.compile(rf"{_LB}prompt_test"),
-    # `.progress.md` 后缀 (filename-anchored)
     re.compile(rf"\.progress\.md{_RB_FILE}"),
-    # `.tryN.txt` N>=1 位数字, try-kernel artifact
     re.compile(rf"\.try\d+\.txt{_RB_FILE}"),
 )
 
 
 def _hits(s: str) -> str | None:
-    """Return the offending fragment if `s` matches any deny rule, else None."""
     if not s:
         return None
     for pat in _DENY_PATTERNS:
@@ -81,78 +80,164 @@ def _hits(s: str) -> str | None:
     return None
 
 
-def _candidate_strings(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
-    """Extract every argument field that may contain a path-like string.
+# ----------------------------------------------------------------------------
+# Path token extraction & resolution
+# ----------------------------------------------------------------------------
 
-    Only covers the four read-class tools we hook (Bash/Read/Grep/Glob);
-    Write/Edit are intentionally NOT inspected — agent is free to write
-    scratch files anywhere.
-    """
-    if tool_name == "Bash":
-        # Whole command — substring match will catch e.g. `cat sessions-x/y.md`.
-        return [tool_input.get("command", "")]
+# Absolute path: `/...` until whitespace or a common shell metachar boundary.
+_ABS_PATH_RE = re.compile(r"""(?:^|[\s'"=\(])(/[^\s'"\(\)<>|;&]+)""")
+
+# Relative path with explicit ./ or ../ prefix, OR any token containing `/`
+# (assumed to denote a path; bare `foo.cpp` is NOT caught — it's ambiguous with
+# command/flag names). The bare-name case is a known limitation documented in
+# the plan; agent can read REPO_ROOT/foo.cpp via Bash without us catching it,
+# but those top-level files aren't contamination sources.
+_REL_PATH_RE = re.compile(
+    r"""(?:^|[\s'"=\(])(\.{1,2}/[^\s'"\(\)<>|;&]*|[A-Za-z0-9_][^\s'"\(\)<>|;&/]*/[^\s'"\(\)<>|;&]+)"""
+)
+
+
+def _extract_path_tokens(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
+    """Extract every path-like token from a tool call's args."""
     if tool_name == "Read":
-        return [tool_input.get("file_path", "")]
-    if tool_name in ("Grep", "Glob"):
-        return [
-            tool_input.get("pattern", ""),
-            tool_input.get("path", ""),
-            tool_input.get("glob", ""),
-        ]
+        v = tool_input.get("file_path") or ""
+        return [v] if v else []
+    if tool_name == "Glob":
+        out = []
+        for k in ("path", "pattern"):
+            v = tool_input.get(k) or ""
+            if v:
+                out.append(v)
+        return out
+    if tool_name == "Grep":
+        out = []
+        for k in ("path", "glob"):
+            v = tool_input.get(k) or ""
+            if v:
+                out.append(v)
+        # Only treat pattern as a path if it contains '/' (else it's a regex).
+        pat = tool_input.get("pattern") or ""
+        if pat and "/" in pat:
+            out.append(pat)
+        return out
+    if tool_name == "Bash":
+        cmd = tool_input.get("command") or ""
+        if not cmd:
+            return []
+        toks: list[str] = []
+        for m in _ABS_PATH_RE.finditer(cmd):
+            toks.append(m.group(1))
+        seen_abs = set(toks)
+        for m in _REL_PATH_RE.finditer(cmd):
+            tok = m.group(1)
+            if tok.startswith("/"):
+                # Already caught by abs regex; skip dedup
+                continue
+            if tok in seen_abs:
+                continue
+            toks.append(tok)
+        return toks
     return []
 
 
-def build_guard(log_path: str | None = None):
-    """Return ``(hooks_dict, close_fn)``.
+def _resolve_path(p: str, cwd: str) -> str:
+    """Normalize p to an absolute path; relatives are joined against cwd."""
+    if p.startswith("/"):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(cwd, p))
 
-    Pass ``hooks_dict`` to ``ClaudeAgentOptions(hooks=...)``. Call ``close_fn``
-    (typically in the run's ``finally`` block) to flush + close the audit log.
+
+def _under_allowed(absp: str, allow_prefixes: tuple[str, ...]) -> bool:
+    """True if absp is under one of the allow prefixes (each prefix ends with /)."""
+    return any(absp == pre.rstrip("/") or absp.startswith(pre) for pre in allow_prefixes)
+
+
+# ----------------------------------------------------------------------------
+# Hook factory
+# ----------------------------------------------------------------------------
+
+def _deny_response(tool: str, raw: str, reason: str) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                f"contamination guard: {reason} ({tool} arg '{raw[:120]}')"
+            ),
+        }
+    }
+
+
+def build_guard(
+    log_path: str | None = None,
+    *,
+    cwd: str,
+    strict: bool = True,
+):
+    """Build the PreToolUse hook for `Read|Bash|Grep|Glob` and an audit-log closer.
 
     Args:
-        log_path: file to append JSON-lines audit entries to. None disables logging.
+        log_path: append JSONL audit entries here. None disables logging.
+        cwd: the project root path passed to ClaudeAgentOptions.cwd. Required
+             for relative-path resolution and (in strict mode) the allow list.
+        strict: True (default) = combined allow (cwd only) + deny.
+                False = legacy deny-only mode (sessions-/output/etc).
+
+    Returns (hooks_dict, close_fn).
     """
     log_f = open(log_path, "a", encoding="utf-8") if log_path else None
+    repo_root = str(Path(cwd).resolve())
+    allow_prefixes = (repo_root + "/",) if strict else ()
+    mode_tag = "strict" if strict else "loose"
+
+    def _audit(rec: dict) -> None:
+        if log_f is not None and not log_f.closed:
+            log_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            log_f.flush()
 
     async def _guard(input_, tool_use_id, ctx):
-        # input_ is a PreToolUseHookInput TypedDict per claude_agent_sdk.types.
         name = input_["tool_name"]
         args = input_.get("tool_input") or {}
-        for s in _candidate_strings(name, args):
-            hit = _hits(str(s))
-            if not hit:
+        for raw in _extract_path_tokens(name, args):
+            if not raw:
                 continue
-            if log_f is not None:
-                log_f.write(
-                    json.dumps(
-                        {
-                            "ts": time.time(),
-                            "tool": name,
-                            "hit": hit,
-                            "arg_preview": str(s)[:300],
-                        },
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
-                log_f.flush()
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": (
-                        f"contamination guard: '{hit}' detected in {name} arg "
-                        f"(A/B-test isolation; see <op>.guard.log)"
-                    ),
-                }
-            }
+            if strict:
+                resolved = _resolve_path(raw, repo_root)
+                # Step 1: allowlist
+                if not _under_allowed(resolved, allow_prefixes):
+                    _audit({
+                        "ts": time.time(), "tool": name, "mode": mode_tag,
+                        "raw_path": raw, "resolved": resolved,
+                        "stage": "allowlist",
+                        "reason": "not under project root",
+                    })
+                    return _deny_response(name, raw, "path outside project root")
+                # Step 2: denylist (within allowed scope)
+                hit = _hits(resolved)
+                if hit:
+                    _audit({
+                        "ts": time.time(), "tool": name, "mode": mode_tag,
+                        "raw_path": raw, "resolved": resolved,
+                        "stage": "denylist",
+                        "reason": f"matched: {hit}",
+                    })
+                    return _deny_response(name, raw, f"matches deny pattern '{hit}'")
+            else:
+                # legacy deny-only on raw string (no path resolution)
+                hit = _hits(str(raw))
+                if hit:
+                    _audit({
+                        "ts": time.time(), "tool": name, "mode": mode_tag,
+                        "raw_path": raw, "resolved": raw,
+                        "stage": "denylist",
+                        "reason": f"matched: {hit}",
+                    })
+                    return _deny_response(name, raw, f"matches deny pattern '{hit}'")
         return {}
 
     hooks = {
         "PreToolUse": [
-            HookMatcher(
-                matcher="Bash|Read|Grep|Glob",
-                hooks=[_guard],
-            ),
+            HookMatcher(matcher="Bash|Read|Grep|Glob", hooks=[_guard]),
         ],
     }
 
