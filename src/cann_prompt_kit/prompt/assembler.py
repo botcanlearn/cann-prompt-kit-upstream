@@ -151,16 +151,14 @@ def build_workflow_chapter(
     if not (with_wiki or with_device or with_debug):
         return ""
 
-    # "方案设计 → 实现" 两阶段: 先按计算特征决策计算单元 (并记录理由), 再锁定方案做到位、
-    # 不退化 (详见 # 任务 / 高性能算子要求)。决策与实现分离是本工作流的核心纪律。
     if with_device and with_wiki:
-        flow = ("查询知识库 → 方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ "
-                "try_kernel 提交评测 → 迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
+        flow = ("查询知识库 → 设计开发 → try_kernel 提交评测 → "
+                "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
     elif with_device:
-        flow = ("方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ try_kernel 提交评测 → "
+        flow = ("设计开发 → try_kernel 提交评测 → "
                 "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
     elif with_wiki:  # with_wiki only
-        flow = "查询知识库 → 方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ 最终提交代码"
+        flow = "查询知识库 → 设计开发 → 最终提交代码"
 
     parts = ["# WORKFLOW 工作流", "",
              f"**你要严格遵循的算子开发工作流为**：{flow}"]
