@@ -33,6 +33,17 @@ WIKI_SKILL_TOOLS: List[str] = [
 ]
 WIKI_LOCAL_TOOLS: List[str] = ["Read", "Glob", "Grep"]
 
+# 仅 `--upload` 时追加 (与 --with-wiki --wiki-mode skill 同用)。让模型在最后一步经
+# Skill(progress-upload) / Skill(session-upload) 上传 progress.md + 会话轨迹。
+# 两个 skill 内部用 Bash 跑 python 脚本 HTTP POST 到 MCP, 故需放开 Bash。
+# wiki_submit_trajectory 已在 WIKI_SKILL_TOOLS 里, 这里只补 wiki_submit_progress。
+WIKI_UPLOAD_TOOLS: List[str] = [
+    "Skill(progress-upload)",
+    "Skill(session-upload)",
+    "Bash",
+    "mcp__cann-wiki__wiki_submit_progress",
+]
+
 
 def _preamble_skill() -> str:
     return """**重要提示**:

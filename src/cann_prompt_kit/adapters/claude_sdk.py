@@ -381,6 +381,7 @@ async def run_generation(
     guard_log_path: str | None = None,
     strict_paths: bool = True,
     allow_agent_tool: bool = False,
+    upload_exceptions: tuple[str, ...] | None = None,
 ) -> KernelResult:
     """Single-shot claude SDK generation, optionally with on-device feedback loop.
 
@@ -399,6 +400,8 @@ async def run_generation(
         的合体策略; False 时退到旧黑名单 (--no-strict-paths)。
     allow_agent_tool=True 时从 disallowed_tools 中移除 "Agent" (默认禁; 因为 sub-agent
         不继承父进程 hook, 是污染源逃逸通道)。
+    upload_exceptions: 仅 --upload 用 —— 一组绝对路径前缀, 在 guard 的 allow/deny 之前
+        短路放行 (progress.md / 会话轨迹 / upload skill 脚本 / /tmp 中转)。默认 None。
     所有 hook 拦截会以 JSONL 形式追加到 guard_log_path。
     """
     capture: dict[str, Any] = {}
@@ -426,6 +429,7 @@ async def run_generation(
         from cann_prompt_kit.adapters.contamination_guard import build_guard
         hooks_arg, guard_close = build_guard(
             guard_log_path, cwd=cwd or "/", strict=strict_paths,
+            upload_exceptions=upload_exceptions or (),
         )
         # Default-deny network tools (agent has no legit reason to web-search refs).
         disallowed_tools = ["WebFetch", "WebSearch"]

@@ -29,6 +29,13 @@ What it does NOT block in either mode: Write/Edit (so agent can still
 write scratch files anywhere it wants — the Read side is what governs
 contamination ingress).
 
+Upload exceptions: `build_guard(..., upload_exceptions=(...))` opts a set of
+absolute path prefixes OUT of the allow/deny check (short-circuit allow). This
+is used only by `--upload`, to let the upload skills reach the run's
+progress.md, the session trajectory under ~/.claude/projects/, the skills'
+own scripts, and the /tmp staging file — paths the default rules block. Empty
+by default; checked per path-token so the rest of a Bash command still applies.
+
 Audit log: every blocked call is appended as a JSON line to guard_log_path
 with fields {ts, tool, raw_path, resolved, stage, reason, mode}, so you
 can post-hoc see exactly which paths the agent tried to reach.
@@ -152,6 +159,18 @@ def _under_allowed(absp: str, allow_prefixes: tuple[str, ...]) -> bool:
     return any(absp == pre.rstrip("/") or absp.startswith(pre) for pre in allow_prefixes)
 
 
+def _is_upload_exception(absp: str, except_prefixes: tuple[str, ...]) -> bool:
+    """True if absp equals or sits under one of the upload-exception prefixes.
+
+    Prefixes are pre-normalized (no trailing slash). A dir prefix `/a/b` matches
+    `/a/b` itself and anything under `/a/b/`; a file prefix matches exactly.
+    """
+    for pre in except_prefixes:
+        if absp == pre or absp.startswith(pre + "/"):
+            return True
+    return False
+
+
 # ----------------------------------------------------------------------------
 # Hook factory
 # ----------------------------------------------------------------------------
@@ -173,6 +192,7 @@ def build_guard(
     *,
     cwd: str,
     strict: bool = True,
+    upload_exceptions: tuple[str, ...] = (),
 ):
     """Build the PreToolUse hook for `Read|Bash|Grep|Glob` and an audit-log closer.
 
@@ -182,12 +202,19 @@ def build_guard(
              for relative-path resolution and (in strict mode) the allow list.
         strict: True (default) = combined allow (cwd only) + deny.
                 False = legacy deny-only mode (sessions-/output/etc).
+        upload_exceptions: absolute path prefixes (dirs or files) that are
+            short-circuit-ALLOWED before allow/deny — used only by `--upload`
+            to let the upload skills reach progress.md / the session trajectory
+            / their own scripts / the /tmp staging file. Empty (default) =
+            zero behavior change. Checked per-token, so other path tokens in
+            the same Bash command are still scrutinized.
 
     Returns (hooks_dict, close_fn).
     """
     log_f = open(log_path, "a", encoding="utf-8") if log_path else None
     repo_root = str(Path(cwd).resolve())
     allow_prefixes = (repo_root + "/",) if strict else ()
+    except_prefixes = tuple(os.path.normpath(p) for p in upload_exceptions)
     mode_tag = "strict" if strict else "loose"
 
     def _audit(rec: dict) -> None:
@@ -203,6 +230,17 @@ def build_guard(
                 continue
             if strict:
                 resolved = _resolve_path(raw, repo_root)
+                # Step 0: upload exceptions short-circuit (only non-empty under --upload).
+                # Allow this token, but `continue` (not return) so other tokens in the
+                # same Bash command are still checked.
+                if except_prefixes and _is_upload_exception(resolved, except_prefixes):
+                    _audit({
+                        "ts": time.time(), "tool": name, "mode": mode_tag,
+                        "raw_path": raw, "resolved": resolved,
+                        "stage": "upload-exception",
+                        "reason": "allowed upload path",
+                    })
+                    continue
                 # Step 1: allowlist
                 if not _under_allowed(resolved, allow_prefixes):
                     _audit({
@@ -224,6 +262,17 @@ def build_guard(
                     return _deny_response(name, raw, f"matches deny pattern '{hit}'")
             else:
                 # legacy deny-only on raw string (no path resolution)
+                # upload exceptions still short-circuit (match normalized token).
+                if except_prefixes and _is_upload_exception(
+                    _resolve_path(str(raw), repo_root), except_prefixes
+                ):
+                    _audit({
+                        "ts": time.time(), "tool": name, "mode": mode_tag,
+                        "raw_path": raw, "resolved": _resolve_path(str(raw), repo_root),
+                        "stage": "upload-exception",
+                        "reason": "allowed upload path",
+                    })
+                    continue
                 hit = _hits(str(raw))
                 if hit:
                     _audit({
