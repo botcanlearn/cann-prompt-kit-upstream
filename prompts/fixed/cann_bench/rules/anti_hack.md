@@ -38,6 +38,4 @@ E. dtype 全覆盖
      `launch_<op>_kernel_<dtype_suffix>` 入口 (float/half/bfloat16/int32 等),
      plugin 的 scalar_type 分支也必须覆盖
 
-F. cmake_src 必须用 register_direct_launch_op
-   - 不允许 register_aclnn_op
-   - 必须包含 --npu-arch=dav-2201 编译选项
+{{CMAKE_ANTI_HACK_RULE}}

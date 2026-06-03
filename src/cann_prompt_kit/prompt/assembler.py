@@ -54,6 +54,39 @@ def _render_2string_contract(spec: dict, directive: str) -> str:
     )
 
 
+_CMAKE_ANTI_HACK_RULE = (
+    "F. cmake_src 必须用 register_direct_launch_op\n"
+    "   - 不允许 register_aclnn_op\n"
+    "   - 必须包含 --npu-arch=dav-2201 编译选项"
+)
+
+
+def _render_anti_hack(two_string: bool) -> str:
+    """ANTI-HACK 规则。2-string 模式模型不写 cmake_src, 去掉只和 cmake 相关的规则 F
+    (它是最后一条, 去掉不影响其余编号)。4-string 保持原文逐字不变。"""
+    return render_template(
+        load_md("fixed/cann_bench/rules/anti_hack"),
+        CMAKE_ANTI_HACK_RULE="" if two_string else _CMAKE_ANTI_HACK_RULE,
+    ).rstrip("\n")
+
+
+def _render_task_outputs(spec: dict, two_string: bool) -> str:
+    """TASK 概览里"产出几个源码字符串 + 落盘文件"那段, 按模式选 2-string / 4-string 版。
+
+    2-string 模式下模型只交 kernel+plugin, 所以这段绝不能再提 4 个字符串 / launch_h /
+    CMakeLists / FUNC_UPPER —— 否则模型会把"4 个源码字符串"抄进 task_description 与 wiki
+    query, 与 2-string 契约自相矛盾。
+    """
+    name = "task_outputs_2string" if two_string else "task_outputs_4string"
+    return render_template(
+        load_md(f"fixed/cann_bench/sections/{name}"),
+        func_name=spec["func_name"],
+        FUNC_UPPER=spec["func_name"].upper(),
+        schema_str=spec["schema_str"],
+        supported_dtypes=", ".join(spec["supported_dtypes"]),
+    )
+
+
 def _render_one_shot(example: str = DEFAULT_EXAMPLE) -> str:
     return render_template(
         load_md("fixed/cann_bench/sections/one_shot"),
@@ -104,6 +137,7 @@ def build_workflow_chapter(
     max_device_iters: int = 0,
     with_debug: bool = False,
     max_debug_iters: int = 0,
+    two_string: bool = False,
     fixed_prefix: str = "fixed/cann_bench",
 ) -> str:
     """组装 `# WORKFLOW 工作流` 章节. 仅当 with_wiki 或 with_device 时非空.
@@ -117,14 +151,16 @@ def build_workflow_chapter(
     if not (with_wiki or with_device or with_debug):
         return ""
 
+    # "方案设计 → 实现" 两阶段: 先按计算特征决策计算单元 (并记录理由), 再锁定方案做到位、
+    # 不退化 (详见 # 任务 / 高性能算子要求)。决策与实现分离是本工作流的核心纪律。
     if with_device and with_wiki:
-        flow = ("查询知识库 → 设计开发 → try_kernel 提交评测 → "
-                "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
+        flow = ("查询知识库 → 方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ "
+                "try_kernel 提交评测 → 迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
     elif with_device:
-        flow = ("设计开发 → try_kernel 提交评测 → "
+        flow = ("方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ try_kernel 提交评测 → "
                 "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
     elif with_wiki:  # with_wiki only
-        flow = "查询知识库 → 设计开发 → 最终提交代码"
+        flow = "查询知识库 → 方案设计（定计算单元 + 理由）→ 实现（锁定方案、做到位）→ 最终提交代码"
 
     parts = ["# WORKFLOW 工作流", "",
              f"**你要严格遵循的算子开发工作流为**：{flow}"]
@@ -145,9 +181,16 @@ def build_workflow_chapter(
             "AscendC 知识盲区 (API 签名 / 编程范式 / 已知坑 / 工具链) 而非纯 typo, "
             "应再调一次 `Skill(cann-ask)` 并把失败片段附在查询里。"
         ) if with_wiki else ""
+        # 2-string 模式 try_kernel 只收 kernel+plugin、提交走 submit_kernel_2string;
+        # 4-string 收全 4 段、提交走 submit_kernel_4string。
+        try_fields = ("2 个字段 (kernel_src / plugin_src)" if two_string
+                      else "4 个字段 (kernel_src / launch_h_src / plugin_src / cmake_src)")
+        submit_tool = "submit_kernel_2string" if two_string else "submit_kernel_4string"
         device_md = render_template(
             load_md(f"{fixed_prefix}/directives/device_loop"),
             max_iters=str(max_device_iters),
+            TRY_FIELDS=try_fields,
+            SUBMIT_TOOL=submit_tool,
             WIKI_FEEDBACK=wiki_feedback,
         ).strip()
         parts += ["", "## Device测试代码的注意事项", "", device_md]
@@ -159,6 +202,7 @@ def build_workflow_chapter(
             debug_md = render_template(
                 load_md(f"{fixed_prefix}/directives/debug_loop"),
                 max_iters=str(max_debug_iters),
+                SUBMIT_TOOL="submit_kernel_2string" if two_string else "submit_kernel_4string",
             ).strip()
             parts += ["", "## Debug 调试的注意事项", "", debug_md]
         except (FileNotFoundError, OSError):
@@ -238,6 +282,7 @@ def build_prompt(
         max_device_iters=max_device_iters,
         with_debug=with_debug,
         max_debug_iters=max_debug_iters,
+        two_string=two_string,
     )
 
     # # 附加任务 = wiki 复盘 (progress_log) + 用户自定义 optional 块; 任一非空才出现.
@@ -255,12 +300,13 @@ def build_prompt(
     one_shot = (_render_one_shot_2string(example) if two_string
                 else _render_one_shot(example))
     blocks = {
+        "TASK_OUTPUTS": _render_task_outputs(spec, two_string).rstrip("\n"),
         "ALGORITHM_SPEC": _render_algorithm_spec(spec).rstrip("\n"),
         "OUTPUT_CONTRACT": contract.rstrip("\n"),
         # WORKFLOW 非空时自带尾部空行, 让 main_assembly.md 里 `{{WORKFLOW}}# 红线` 贴合;
         # 为空时整章消失 (紧跟 # 红线).
         "WORKFLOW": (workflow_block.rstrip("\n") + "\n\n") if workflow_block else "",
-        "ANTI_HACK_RULES": load_md("fixed/cann_bench/rules/anti_hack").rstrip("\n"),
+        "ANTI_HACK_RULES": _render_anti_hack(two_string),
         "COUNTER_EXAMPLES": load_md("fixed/cann_bench/rules/counter_examples").rstrip("\n"),
         "ONE_SHOT": one_shot.rstrip("\n"),
         "OPTIONAL_BLOCKS": optional_final,

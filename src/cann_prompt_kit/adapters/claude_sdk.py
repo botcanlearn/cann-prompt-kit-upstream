@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -327,13 +328,23 @@ def _make_kernel_server(
     return create_sdk_mcp_server(name="kernel", version="1.0.0", tools=tools)
 
 
+def _now_iso() -> str:
+    """cpk 宿主的真实本地时间 (ISO-8601 带时区), 注入到工具结果里给模型写 progress 用。
+
+    模型自身没有时钟、也没有 Bash 跑 `date`, 之前只能伪造时间戳。每次 try/debug 结果都带上
+    真实时间, 模型据此写 progress entry 的 timestamp 即可 (见 progress_log directive)。
+    """
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def _format_debug_text(dres, attempt: int, max_iters: int, remaining: int) -> str:
     """模型可读的 debug_kernel 反馈文案。"""
+    ts = f"[系统时间 {_now_iso()}] "
     if getattr(dres, "error", None):
-        return (f"debug_kernel attempt {attempt}/{max_iters}: client error: {dres.error}. "
+        return (f"{ts}debug_kernel attempt {attempt}/{max_iters}: client error: {dres.error}. "
                 f"剩余 {remaining} 次。")
     return (
-        f"debug_kernel attempt {attempt}/{max_iters} (mode={getattr(dres,'mode','?')}): "
+        f"{ts}debug_kernel attempt {attempt}/{max_iters} (mode={getattr(dres,'mode','?')}): "
         f"{getattr(dres,'summary','') or '(no detail)'}\n"
         f"debug_id={getattr(dres,'debug_id','')}. 据上面 findings 改 kernel 后再 try_kernel。剩余 {remaining} 次。"
     )
@@ -341,13 +352,14 @@ def _format_debug_text(dres, attempt: int, max_iters: int, remaining: int) -> st
 
 def _format_verdict_text(verdict, attempt: int, max_iters: int, remaining: int) -> str:
     """模型可读的 try_kernel 反馈文案 (两套 spec 共用 — 都是 cann-eval-web EvalVerdict)。"""
+    ts = f"[系统时间 {_now_iso()}] "
     if getattr(verdict, "error", None):
-        return (f"try_kernel attempt {attempt}/{max_iters}: client error: {verdict.error}. "
+        return (f"{ts}try_kernel attempt {attempt}/{max_iters}: client error: {verdict.error}. "
                 f"剩余 {remaining} 次, 修后再 try, 或直接 submit.")
     score_str = (f", score={verdict.score}/100"
                  if getattr(verdict, "score", None) is not None else "")
     return (
-        f"try_kernel attempt {attempt}/{max_iters}: "
+        f"{ts}try_kernel attempt {attempt}/{max_iters}: "
         f"verdict={verdict.verdict}, cases {verdict.case_pass}/{verdict.case_total} passed"
         f"{score_str}. "
         f"job_id={verdict.job_id}. summary: {verdict.summary or '(empty)'}. "
