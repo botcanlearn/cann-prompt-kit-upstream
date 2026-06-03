@@ -39,4 +39,4 @@ operator:
     description: 最大值的索引张量，dtype 固定 int64
     dtype:
     - int64
-  schema: arg_max(Tensor input, int dim, bool keepdim=false) -> Tensor indices
+  schema: arg_max(Tensor input, int dim, bool keepdim=False) -> Tensor indices

@@ -48,4 +48,4 @@ operator:
     dtype:
     - float16
     - float32
-  schema: grid_sampler_3d(Tensor x, Tensor grid, str interpolation_mode="bilinear", str padding_mode="zeros", bool align_corners=false) -> Tensor y
+  schema: grid_sampler_3d(Tensor x, Tensor grid, str interpolation_mode="bilinear", str padding_mode="zeros", bool align_corners=False) -> Tensor y
