@@ -129,6 +129,19 @@ def _render_progress(op_name: str, progress_path: str,
     return pl
 
 
+def _render_upload(op_name: str, progress_path: str,
+                   fixed_prefix: str = "fixed/cann_bench") -> str:
+    """渲染 --upload directive (upload_log): 放进 `# 附加任务` 末尾, 引导模型在
+    submit 后最后一步经 Skill(progress-upload) + Skill(session-upload) 上传。
+
+    fixed_prefix: 评测集固定块前缀 (cann-bench / MKB 各有一份内容一致的副本)。"""
+    return render_template(
+        load_md(f"{fixed_prefix}/directives/upload_log"),
+        progress_path=progress_path,
+        op=op_name,
+    ).strip()
+
+
 def build_workflow_chapter(
     *,
     with_wiki: bool,
@@ -229,6 +242,7 @@ def build_prompt(
     with_self_narration: bool = False,
     with_progress: bool = False,
     progress_path: str | None = None,
+    upload: bool = False,
     example: str = DEFAULT_EXAMPLE,
     two_string: bool = False,
 ) -> str:
@@ -268,6 +282,7 @@ def build_prompt(
             with_self_narration=with_self_narration,
             with_progress=with_progress,
             progress_path=progress_path,
+            upload=upload,
         )
 
     spec = load_op_spec(op_name)
@@ -299,6 +314,11 @@ def build_prompt(
         addon_parts.append(_render_progress(op_name, progress_path))
     if optional_block:
         addon_parts.append(optional_block.rstrip("\n"))
+    if upload:
+        # 上传 directive 放最后, 让它是模型读到的最后一段 (强化 "最后一步" 语义)。
+        if not progress_path:
+            raise ValueError("upload=True 时必须传 progress_path")
+        addon_parts.append(_render_upload(op_name, progress_path))
     optional_final = ("# 附加任务\n\n" + "\n\n".join(addon_parts)) if addon_parts else ""
 
     contract = (_render_2string_contract(spec, directive) if two_string
@@ -377,6 +397,7 @@ def _build_prompt_mkb(
     with_self_narration: bool = False,
     with_progress: bool = False,
     progress_path: str | None = None,
+    upload: bool = False,
 ) -> str:
     """构建一个 MKB 算子的完整 prompt (注册算子开发模式, 6 个源码字符串)。
 
@@ -417,6 +438,10 @@ def _build_prompt_mkb(
         addon_parts.append(_render_progress(op_name, progress_path, fixed_prefix=fixed_prefix))
     if optional_block:
         addon_parts.append(optional_block.rstrip("\n"))
+    if upload:
+        if not progress_path:
+            raise ValueError("upload=True 时必须传 progress_path")
+        addon_parts.append(_render_upload(op_name, progress_path, fixed_prefix=fixed_prefix))
     optional_final = ("# 附加任务\n\n" + "\n\n".join(addon_parts)) if addon_parts else ""
 
     one_shot = _render_mkb_one_shot(spec)

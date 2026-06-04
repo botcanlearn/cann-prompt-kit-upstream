@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""CLI: 一键 setup cann-ask skill + .mcp.json 指向 wiki MCP server.
+"""CLI: 一键 setup cann-wiki skills + .mcp.json 指向 wiki MCP server.
 
-`cpk-gen-claude --with-wiki` 依赖两件事 (都在仓根, 都不入 git):
-  1. `<repo>/.claude/skills/cann-ask/` 软链 → cann-wiki-skills 仓的 skill 目录
+`cpk-gen-claude --with-wiki` (及 --upload) 依赖两件事 (都在仓根, 都不入 git):
+  1. `<repo>/.claude/skills/<name>/` 软链 → cann-wiki-skills 仓的 skill 目录
+     (cann-ask / setup-cann-wiki 给检索; progress-upload / session-upload 给 --upload)
   2. `<repo>/.mcp.json` 写 wiki MCP server URL
 
-本脚本把这两件一次做了, 跑完即可 `cpk-gen-claude --with-wiki`.
+本脚本把这两件一次做了, 跑完即可 `cpk-gen-claude --with-wiki [--upload]`.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from pathlib import Path
 from cann_prompt_kit import REPO_ROOT
 
 
-SKILL_NAMES = ("cann-ask", "setup-cann-wiki")
+SKILL_NAMES = ("cann-ask", "setup-cann-wiki", "progress-upload", "session-upload")
 DEFAULT_SKILLS_DIR = REPO_ROOT.parent / "cann-wiki-skills" / "skills" / "wiki"
 DEFAULT_MCP_URL = "http://localhost:3000/mcp"
 

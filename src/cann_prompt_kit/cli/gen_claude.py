@@ -27,7 +27,7 @@ from cann_prompt_kit.eval_client import (
     DebugResult, EvalVerdict, debug_and_wait, submit_and_wait,
 )
 from cann_prompt_kit.prompt import build_prompt, list_examples
-from cann_prompt_kit.wiki import wiki_prompt_parts
+from cann_prompt_kit.wiki import wiki_prompt_parts, WIKI_UPLOAD_TOOLS
 
 # root 跑 FastMCP / Claude Code skill 沙箱需要这个 env, 否则启动期报错.
 os.environ.setdefault("IS_SANDBOX", "1")
@@ -125,6 +125,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
                          with_self_narration: bool = False,
                          with_progress: bool = False,
                          progress_path: str | None = None,
+                         upload: bool = False,
                          example: str = DEFAULT_EXAMPLE,
                          two_string: bool = False) -> str:
     """claude 路径的完整 prompt.
@@ -151,6 +152,7 @@ def assemble_full_prompt(op: str, *, with_wiki: bool, wiki_mode: str,
         with_self_narration=with_self_narration,
         with_progress=with_progress,
         progress_path=progress_path,
+        upload=upload,
         example=example,
         two_string=two_string,
     )
@@ -241,12 +243,48 @@ def _clean_op_tmp_residue(op: str, card: int) -> None:
               f"{'…' if len(paths) > 4 else ''})", flush=True)
 
 
+def _build_upload_exceptions(*, progress_path: str) -> tuple[str, ...]:
+    """构造 --upload 时给 contamination_guard 的定点放行白名单 (绝对路径前缀)。
+
+    覆盖两个 upload skill 实际会碰的所有路径:
+      - skill 脚本目录 (软链形式 <repo>/.claude/skills/<name>/scripts/ +
+        其 realpath, 因为 SDK 可能报软链路径也可能报真实路径)；
+      - 本 run 的 progress.md (progress-upload 的输入)；
+      - 会话轨迹目录 ~/.claude/projects/ (session-upload 读最新 .jsonl)；
+      - /tmp/session_output.md (session-upload 的中转文件)。
+    其余隔离一律不动。
+    """
+    paths: list[str] = []
+    skills_root = REPO_ROOT / ".claude" / "skills"
+    for name in ("progress-upload", "session-upload"):
+        scripts = skills_root / name / "scripts"
+        # 软链形式 (normpath, 不解析软链)
+        paths.append(os.path.normpath(str(scripts)))
+        # realpath 形式 (解析软链 → cann-wiki-skills 真实目录)
+        try:
+            paths.append(os.path.realpath(str(scripts)))
+        except OSError:
+            pass
+    paths.append(os.path.normpath(progress_path))
+    paths.append(os.path.normpath(os.path.expanduser("~/.claude/projects")))
+    paths.append("/tmp/session_output.md")
+    # 去重, 保持稳定顺序
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return tuple(out)
+
+
 async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
                        with_wiki: bool, wiki_mode: str,
                        device_callback=None, max_device_iters: int = 0,
                        debug_callback=None, max_debug_iters: int = 0,
                        force: bool = False,
                        with_progress: bool = False,
+                       upload: bool = False,
                        stall_timeout: float = 900.0,
                        card: int = -1,
                        sdk_retries: int = 1,
@@ -290,6 +328,14 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             if t not in extra_allowed:
                 extra_allowed.append(t)
 
+    # --upload: 放开 upload skill 工具 + 给 guard 配定点放行白名单。
+    upload_exceptions: tuple[str, ...] = ()
+    if with_wiki and upload:
+        for t in WIKI_UPLOAD_TOOLS:
+            if t not in extra_allowed:
+                extra_allowed.append(t)
+        upload_exceptions = _build_upload_exceptions(progress_path=str(out_dir / f"{op}.progress.md"))
+
     feats = [f"prompt={_kfmt(len(prompt))}"]
     if with_wiki:
         feats.append(f"wiki/{wiki_mode}")
@@ -297,6 +343,8 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
         feats.append(f"上板≤{max_device_iters}轮")
     if with_progress:
         feats.append("progress")
+    if with_wiki and upload:
+        feats.append("upload")
     if isolation:
         iso_bits = ["strict-paths" if strict_paths else "loose-paths",
                     "Agent-allowed" if allow_agent_tool else "Agent-blocked"]
@@ -329,6 +377,7 @@ async def generate_one(prompt: str, out_dir: Path, op: str, *, timeout: int,
             guard_log_path=guard_log_path,
             strict_paths=strict_paths,
             allow_agent_tool=allow_agent_tool,
+            upload_exceptions=upload_exceptions if (isolation and upload) else None,
         )
         attempt += 1
         append_metric(out_dir, result)  # 每次尝试都记一条 (崩溃那次的 cost 也算进去)
@@ -416,6 +465,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
         with_self_narration=args.with_self_narration,
         with_progress=progress_on,
         progress_path=progress_path,
+        upload=args.upload,
         example=args.example,
         two_string=two_string,
     )
@@ -441,6 +491,7 @@ async def _run_op(args: argparse.Namespace, out_dir: Path, op: str, card: int,
                               max_debug_iters=args.debug_iterations,
                               force=args.force,
                               with_progress=progress_on,
+                              upload=args.upload,
                               stall_timeout=args.stall_timeout,
                               card=card,
                               sdk_retries=args.sdk_retries,
@@ -525,6 +576,11 @@ def main() -> None:
     parser.add_argument("--no-progress", action="store_true",
                         help="关闭 wiki 反馈复盘日志 (默认: --with-wiki 时开, 落到 "
                              "<out_dir>/<op>.progress.md; 需 Write/Edit 工具权限)")
+    parser.add_argument("--upload", action="store_true",
+                        help="(仅 --with-wiki --wiki-mode skill) 算子提交后作为最后一步, "
+                             "让模型经 Skill(progress-upload) 上传本 run 的 progress.md + "
+                             "Skill(session-upload) 上传会话轨迹到 CANN Wiki。需 progress 开启 "
+                             "(与 --no-progress 互斥); guard 会对这几条上传路径定点放行。")
     parser.add_argument("--no-isolation", action="store_true",
                         help="关闭 SDK 端 A/B 污染隔离 (默认开). 隔离包含: (a) 每个算子启动前清 "
                              "/tmp 下同名前缀残留; (b) SDK PreToolUse hook 拦 agent 对 sessions-/"
@@ -612,6 +668,17 @@ def main() -> None:
     if args.with_debug and not args.with_device:
         parser.error("--with-debug 必须同时开 --with-device (debug 针对 try_kernel 的上板版本诊断)")
 
+    # --upload 校验 (严格报错, 不静默纠正):
+    if args.upload:
+        if not args.with_wiki:
+            parser.error("--upload 必须同时开 --with-wiki (上传走 wiki MCP server)")
+        if args.wiki_mode != "skill":
+            parser.error("--upload 需要 --wiki-mode skill (上传入口是 Skill, "
+                         "只有 skill 模式下 SDK 才会加载 .claude/skills/)")
+        if args.no_progress:
+            parser.error("--upload 需要 progress (progress.md 是 progress-upload 的输入), "
+                         "不能与 --no-progress 同用")
+
     # --alias fallback 到 --model-name (大多数情况两者就该同名, 避免传两个)
     if args.with_device and not args.alias:
         args.alias = args.model_name
@@ -637,7 +704,8 @@ def main() -> None:
     _cards = _resolve_cards(args)
     progress_on = args.with_wiki and not args.no_progress
     stall = f"{args.stall_timeout:.0f}s" if args.stall_timeout > 0 else "OFF"
-    wiki = f"{args.wiki_mode}" + (f" + progress" if progress_on else "") if args.with_wiki else "OFF"
+    wiki = (f"{args.wiki_mode}" + (f" + progress" if progress_on else "")
+            + (f" + upload" if args.upload else "")) if args.with_wiki else "OFF"
     if args.with_device:
         device = (f"ON · max_iters={args.device_iterations} · {args.device_eval_url} "
                   f"· alias={args.alias}")
