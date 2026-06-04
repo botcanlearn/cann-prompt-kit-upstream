@@ -87,6 +87,16 @@ def _hits(s: str) -> str | None:
     return None
 
 
+# 放行例外: cann-ask 的 wiki 工具 (wiki_get_page / wiki_search) 返回过大时,
+# Claude Code 会把全文转存到 <session>/tool-results/mcp-cann-wiki-*.txt 并让
+# agent 自己分块读。这是 agent 本次对话自己产生的 KB 内容 (合法, 非跨 run 污染),
+# 但路径在 /root/.claude/projects/ 下会被 allowlist + denylist 双重拦死。
+# 这条例外只放行这种 wiki 转存文件, 其它 tool-results / projects 内容仍全拦。
+# 信号键: 路径尾部 `/tool-results/mcp-cann-wiki-<...>.txt` —— 项目内/兄弟项目
+# 不可能出现这个组合, 不会误放。
+_ALLOW_EXCEPTION_RE = re.compile(r"/tool-results/mcp-cann-wiki-[^/]*\.txt$")
+
+
 # ----------------------------------------------------------------------------
 # Path token extraction & resolution
 # ----------------------------------------------------------------------------
@@ -228,19 +238,27 @@ def build_guard(
         for raw in _extract_path_tokens(name, args):
             if not raw:
                 continue
+            resolved = _resolve_path(raw, repo_root)
+            # 放行例外优先于一切检查: cann-ask wiki 转存文件直接允许 (strict/loose 共享)
+            if _ALLOW_EXCEPTION_RE.search(resolved):
+                _audit({
+                    "ts": time.time(), "tool": name, "mode": mode_tag,
+                    "raw_path": raw, "resolved": resolved,
+                    "stage": "allow-exception",
+                    "reason": "cann-ask wiki tool-results dump",
+                })
+                continue
+            # upload 定点放行 (仅 --upload 时 except_prefixes 非空; strict/loose 共享)。
+            # 逐 token continue, 同一条 Bash 命令里其它 token 仍照常检查。
+            if except_prefixes and _is_upload_exception(resolved, except_prefixes):
+                _audit({
+                    "ts": time.time(), "tool": name, "mode": mode_tag,
+                    "raw_path": raw, "resolved": resolved,
+                    "stage": "upload-exception",
+                    "reason": "allowed upload path",
+                })
+                continue
             if strict:
-                resolved = _resolve_path(raw, repo_root)
-                # Step 0: upload exceptions short-circuit (only non-empty under --upload).
-                # Allow this token, but `continue` (not return) so other tokens in the
-                # same Bash command are still checked.
-                if except_prefixes and _is_upload_exception(resolved, except_prefixes):
-                    _audit({
-                        "ts": time.time(), "tool": name, "mode": mode_tag,
-                        "raw_path": raw, "resolved": resolved,
-                        "stage": "upload-exception",
-                        "reason": "allowed upload path",
-                    })
-                    continue
                 # Step 1: allowlist
                 if not _under_allowed(resolved, allow_prefixes):
                     _audit({
@@ -262,17 +280,6 @@ def build_guard(
                     return _deny_response(name, raw, f"matches deny pattern '{hit}'")
             else:
                 # legacy deny-only on raw string (no path resolution)
-                # upload exceptions still short-circuit (match normalized token).
-                if except_prefixes and _is_upload_exception(
-                    _resolve_path(str(raw), repo_root), except_prefixes
-                ):
-                    _audit({
-                        "ts": time.time(), "tool": name, "mode": mode_tag,
-                        "raw_path": raw, "resolved": _resolve_path(str(raw), repo_root),
-                        "stage": "upload-exception",
-                        "reason": "allowed upload path",
-                    })
-                    continue
                 hit = _hits(str(raw))
                 if hit:
                     _audit({

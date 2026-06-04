@@ -128,7 +128,7 @@ gen_claude.py:_run_all()      ← 每个 (run, op):
 
 ## 6. WORKFLOW 章节 (条件, build_workflow_chapter)
 
-`assembler.py:build_workflow_chapter(with_wiki, wiki_mode, with_device, max_device_iters)` 组装 `# WORKFLOW 工作流`, **仅当 `with_wiki or with_device`** 时非空:
+`assembler.py:build_workflow_chapter(with_wiki, wiki_mode, with_device, max_device_iters, with_debug, max_debug_iters, with_self_narration)` 组装 `# WORKFLOW 工作流`, **仅当 `with_wiki or with_device or with_debug or with_self_narration`** 任一为真时非空:
 
 1. **一句话工作流** (按开关组合):
    - device+wiki: `查询知识库 → 设计开发 → try_kernel 提交评测 → 迭代... → 最终提交代码`
@@ -136,8 +136,9 @@ gen_claude.py:_run_all()      ← 每个 (run, op):
    - 仅 wiki: `查询知识库 → 设计开发 → 最终提交代码`
 2. **`## 知识库使用的注意事项`** (仅 with_wiki): 把 `wiki.py:wiki_prompt_parts(wiki_mode)` 返回的 **preamble + suffix 合并**写进来 (去掉 suffix 自带的 `---`)。`skill` 模式 = cann-ask 规则; `local` 模式 = 本地目录读法。
 3. **`## Device测试代码的注意事项`** (仅 with_device): 渲染 `fixed/directives/device_loop.md`, `{{max_iters}}` 填 `--device-iterations`。
+4. **`## 强制 Agent 自述`** (仅 with_self_narration, `--with-self-narration`, 默认关): 原样贴 `fixed/<bench>/directives/self_narration.md`, 要求 agent 在 4 个时间点 (`pre_query` / `post_search` / `post_pages` / `post_try`) 输出固定格式的 `### Agent 自述 [<stage>]` 结构化反思块 (含 verbatim 实证引用)。供下游 `tools/view_trace.py` 识别为 `self_narration` 节点 (淡蓝卡片 + "谨慎参考" 提醒) + 未来 analyzer 解析。**与 with_wiki / with_device 正交**, 跑 4 条件对照实验时显式控制 (见 `README.md` → "Agent 自述")。
 
-> 改工作流文案 → `build_workflow_chapter`; 改知识库注意事项 → `wiki.py` 的 `_preamble_skill`/`_suffix_skill`; 改 device 段 → `device_loop.md`。
+> 改工作流文案 → `build_workflow_chapter`; 改知识库注意事项 → `wiki.py` 的 `_preamble_skill`/`_suffix_skill`; 改 device 段 → `device_loop.md`; 改自述要求 → `self_narration.md` (cann_bench + multikernelbench 各一份, 内容一致)。
 
 ---
 
@@ -211,6 +212,7 @@ progress_path= str((out_dir / f"{op}.progress.md").resolve())   # 仅 progress_o
 | WORKFLOW 一句话工作流 | `assembler.build_workflow_chapter` |
 | 知识库注意事项 (preamble/suffix/工具/skill-vs-local) | `src/cann_prompt_kit/wiki.py` |
 | Device 注意事项 (try_kernel 用法) | `fixed/directives/device_loop.md`; 次数本身 = `--device-iterations` |
+| Agent 自述要求 (4 时间点反思) | `fixed/<bench>/directives/self_narration.md`; 是否注入 = `--with-self-narration` (默认关) |
 | wiki 复盘模板 | `fixed/directives/progress_log.md`; 是否注入 = `--with-wiki` 且不带 `--no-progress` |
 | 复盘日志落盘路径 | `gen_claude.py:_run_all` (out_dir + `<op>.progress.md`) |
 | 用户临时加一段 | `--extra-prompt <md>` (进 # 附加任务) |

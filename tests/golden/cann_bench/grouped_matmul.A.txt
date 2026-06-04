@@ -339,7 +339,6 @@ y = cann_bench.grouped_matmul(x, weight_t, bias, group_list, split_item=2, trans
 3. `try_kernel` 返回 `verdict / case_pass / case_total / summary`, 失败时 summary 含编译错或精度错的关键信息。
 4. **`submit_kernel_4string` 仍是最终交付的唯一出口**, 必须调一次。即便 `try_kernel` 已 verdict=passed, 也必须再 submit 一次相同的最终版本 (submit 是产物落盘的入口)。
 5. **submit_kernel_4string 有前置硬门槛**: 你**必须先至少调用一次 `try_kernel`** 在真实 NPU 上验证; 一次都没 try 就 submit 会被工具**直接拒绝 (isError)**。正确流程: try_kernel 看反馈 → 修 → 再 try → verdict=passed (或迭代到满意 / 次数耗尽) → submit_kernel_4string 收口。只 try 不 submit = 本算子无产出。
-6. **Wiki 反馈循环 (若启用 wiki)**: 每次 `try_kernel` 拿到失败后, 若失败原因属于 AscendC 知识盲区 (API 签名 / 编程范式 / 已知坑 / 工具链) 而非纯 typo, 应再调一次 `Skill(cann-ask)` 并把失败片段附在查询里。
 
 # 红线（违反任意一条 = 0 分）
 
@@ -778,7 +777,7 @@ register_direct_launch_op(
 4. **证据段要具体**: 引用真实报错文本片段 (截取关键 50-200 字)、引用 wiki 页面路径、引用社区 issue 编号等。**不要写 "经测试发现" 这种空话**
 5. **空查询场景 (谨慎使用)**: 整条 try 没查 wiki、没什么诉求, 允许极短 entry, 只写 "本轮做了什么" 和 "反思: 无新增 wiki 诉求" 即可, 其他段省略。**但不允许连续两轮以上都 "本轮无 wiki 查询"** —— 若本轮跳过查询, 必须在 "本轮做了什么" 段写出跳过的原因 (如 "上一轮 compile_error 是变量名 typo, wiki 帮不上"), 让维护方能辨别 "无 wiki 诉求" 是否合理, 而非默认偷懒
 6. **不要为了凑字数编需求**: 这个文件给真人 review, 凭空造的 "诉求" 反而是负价值; 诚实就好
-7. **timestamp 用日历时间**: 用 `date -Iseconds` 风格 (或就近的简单格式), 不要伪造
+7. **timestamp 用工具结果里的系统时间**: 每次 `try_kernel` / `debug_kernel` 的返回都以 `[系统时间 <ISO-8601>]` 开头 —— 写该 try 的 entry 时**直接抄这个时间戳**, **不要自己编/估算**时间 (你没有时钟)。首次写入用第一次 try 结果里的时间。
 
 ### 五种 "命中类型" 参考 (写在反思段里的自然语言, 不强制打 tag)
 

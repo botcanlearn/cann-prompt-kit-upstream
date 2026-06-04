@@ -162,7 +162,35 @@ _RICH_TOOLS = {
     "Write", "Edit",
 }
 
-# Minimum chars for an assistant text segment to appear as its own node.
+# Recognize the agent's structured self-narration blocks emitted when
+# `--with-self-narration` is on. `re.M` so the `^`-anchored header also matches
+# mid-message (the agent often writes a lead-in sentence like "我先查询知识库…"
+# BEFORE the `### Agent 自述 [...]` header in the same assistant message); the
+# captured `stage` becomes part of the node title.
+_SELF_NARRATION_RE = re.compile(
+    r"^###\s+Agent\s+自述\s+\[(pre_query|post_search|post_pages|post_try)\]",
+    re.M,
+)
+
+
+def _segment_self_narration(text: str) -> list[tuple[str, Optional[str]]]:
+    """Split one assistant text block into ordered segments around self-narration
+    headers. Returns [(segment_text, stage_or_None), ...]: stage=None marks ordinary
+    prose, a non-None stage marks a `### Agent 自述 [stage]` block (header through to
+    the next header / end). Leading prose before the first header (the common
+    "我先查询知识库…" lead-in) is kept as its own prose segment, so the self-narration
+    still renders as an INDEPENDENT node instead of being swallowed by the prose."""
+    matches = list(_SELF_NARRATION_RE.finditer(text))
+    if not matches:
+        return [(text, None)]
+    segs: list[tuple[str, Optional[str]]] = []
+    pre = text[: matches[0].start()]
+    if pre.strip():
+        segs.append((pre, None))
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        segs.append((text[m.start():end], m.group(1)))
+    return segs
 
 
 @dataclass
@@ -260,9 +288,15 @@ def build_nodes(events: list[RawEvent]) -> list[Node]:
 
             if tool in (_TRY_KERNEL, _SUBMIT_KERNEL, _SUBMIT_KERNEL_ALT, _SUBMIT_KERNEL_2):
                 result_raw, i = _consume_result(events, i)
-                # absorb following assistant text as reaction
+                # absorb following assistant text as reaction — but STOP at a
+                # `### Agent 自述 [post_try]` header so the structured self-narration
+                # gets its own node (it's the most important attribution signal).
                 reaction = ""
                 while i < len(events) and events[i].role == "assistant" and events[i].kind == "text":
+                    # Stop before a message that contains a self-narration block
+                    # (even after a lead-in sentence) so post_try renders standalone.
+                    if _SELF_NARRATION_RE.search(events[i].text):
+                        break
                     if reaction:
                         reaction += "\n\n"
                     reaction += events[i].text
@@ -338,15 +372,31 @@ def build_nodes(events: list[RawEvent]) -> list[Node]:
             continue
 
         if ev.role == "assistant" and ev.kind == "text":
-            stripped = ev.text.strip()
-            if stripped:
-                nodes.append(
-                    Node(
-                        kind="assistant_text", title="Agent",
-                        summary=_first_line(stripped, 140),
-                        details={"text": ev.text},
-                    )
-                )
+            if ev.text.strip():
+                # One assistant message may hold a lead-in sentence + a
+                # `### Agent 自述 [...]` block; split so the self-narration renders
+                # as its own node instead of being wrapped inside the prose.
+                for seg_text, stage in _segment_self_narration(ev.text):
+                    seg_stripped = seg_text.strip()
+                    if not seg_stripped:
+                        continue
+                    if stage is not None:
+                        nodes.append(
+                            Node(
+                                kind="self_narration",
+                                title=f"🤖 Agent 自述 [{stage}]",
+                                summary=_first_line(seg_stripped, 140),
+                                details={"text": seg_text, "stage": stage},
+                            )
+                        )
+                    else:
+                        nodes.append(
+                            Node(
+                                kind="assistant_text", title="Agent",
+                                summary=_first_line(seg_stripped, 140),
+                                details={"text": seg_text},
+                            )
+                        )
             i += 1
             continue
 
@@ -518,6 +568,19 @@ html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFo
 .node-edit { border-left-color: #0ea5e9; }
 .node-assistant_text { border-left-color: #f59e0b; background: #fefce8; }
 .node-assistant_text .node-title { color: #92400e; }
+.node-self_narration { border-left-color: #0284c7; background: #e0f2fe; }
+.node-self_narration .node-title { color: #075985; }
+.node-self_narration .node-summary { color: #0c4a6e; }
+.self-narration-footer { font-size: 11px; color: #6b7280; margin-top: 8px; padding-top: 6px; border-top: 1px dashed #bae6fd; }
+.md-body { font-size: 13px; line-height: 1.6; color: #0c4a6e; }
+.md-body .md-h { font-weight: 700; color: #075985; margin: 8px 0 4px; }
+.md-body .md-h1, .md-body .md-h2, .md-body .md-h3 { font-size: 14px; }
+.md-body .md-li { margin: 3px 0; word-break: break-word; overflow-wrap: anywhere; }
+.md-body .md-bullet { color: #0284c7; font-weight: 700; }
+.md-body p { margin: 5px 0; word-break: break-word; overflow-wrap: anywhere; }
+.md-body strong { color: #075985; font-weight: 700; }
+.md-body code { background: #cfe9fd; color: #0c4a6e; padding: 0 4px; border-radius: 3px; font-family: 'SFMono-Regular','Consolas','Menlo',monospace; font-size: 12px; }
+.md-body .md-bq { border-left: 3px solid #7dd3fc; margin: 6px 0; padding: 2px 10px; background: rgba(255,255,255,.45); color: #075985; }
 .node-try_kernel { border-left-color: #f97316; background: #fffbeb; }
 .node-submit_kernel { border-left-color: #ef4444; background: #fef2f2; }
 .node-initial_task { border-left-color: #8b5cf6; }
@@ -529,7 +592,8 @@ html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFo
 .node-title { font-weight: 600; font-size: 13px; color: #1f2937; }
 .node-kind { font-size: 11px; color: #9ca3af; text-transform: uppercase; letter-spacing: .04em; margin-left: 6px; }
 .node-summary { font-size: 13px; color: #4b5563; margin-top: 3px; word-break: break-word; overflow-wrap: anywhere; white-space: pre-wrap; }
-.node-toggle { color: #6b7280; font-size: 11px; padding: 1px 6px; border: 1px solid #d1d5db; border-radius: 3px; flex-shrink: 0; }
+.node-toggle { color: #6b7280; font-size: 11px; padding: 1px 6px; border: 1px solid #d1d5db; border-radius: 3px; flex-shrink: 0; cursor: pointer; background: #f9fafb; }
+.node-toggle:hover { background: #e5e7eb; color: #1f2937; border-color: #9ca3af; }
 .node-details { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px dashed #e5e7eb; min-width: 0; max-width: 100%; }
 .node.expanded .node-details { display: block; }
 .node-details .label { font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: .04em; margin: 8px 0 4px; }
@@ -626,7 +690,10 @@ function toggleAllKinds(allCheckbox) {
 document.addEventListener('click', function(e){
   var hdr = e.target.closest('.node-header');
   if (!hdr) return;
-  if (e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return;
+  // Whole header — including the +/- toggle button — expands/collapses. The
+  // toggle is the only interactive element inside .node-header; diff buttons and
+  // legend checkboxes live OUTSIDE it (in .node-details / .legend), so they are
+  // unaffected by removing the old BUTTON/INPUT bail-out.
   toggleNode(hdr.parentElement);
 });
 """
@@ -634,6 +701,67 @@ document.addEventListener('click', function(e){
 
 def esc(s: str) -> str:
     return html.escape(s or "", quote=True)
+
+
+# ---- minimal markdown renderer (pure stdlib; scoped to the subset that appears
+# in Agent self-narration: headings / unordered lists with indent nesting /
+# **bold** / `inline code` / > blockquote). NOT a general markdown engine. ----
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_CODE_RE = re.compile(r"`([^`]+?)`")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_LIST_RE = re.compile(r"^(\s*)[-*]\s+(.*)$")
+_MD_BQ_RE = re.compile(r"^>\s?(.*)$")
+
+
+def _md_inline(s: str) -> str:
+    """Escape, then apply inline **bold** + `code`. `**`/backtick survive esc()
+    (it only touches & < > " '), so the regexes still fire on escaped text."""
+    out = esc(s)
+    out = _MD_CODE_RE.sub(r"<code>\1</code>", out)
+    out = _MD_BOLD_RE.sub(r"<strong>\1</strong>", out)
+    return out
+
+
+def _md_to_html(text: str) -> str:
+    """Render the self-narration markdown subset to HTML. List nesting is done by
+    indent → left-margin (no real <ul> nesting) to stay robust + valid."""
+    parts: list[str] = []
+    para: list[str] = []
+
+    def flush_para() -> None:
+        if para:
+            parts.append(f'<p>{_md_inline(" ".join(para))}</p>')
+            para.clear()
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip():
+            flush_para()
+            continue
+        m = _MD_HEADING_RE.match(line)
+        if m:
+            flush_para()
+            lvl = min(len(m.group(1)), 6)
+            parts.append(f'<div class="md-h md-h{lvl}">{_md_inline(m.group(2))}</div>')
+            continue
+        m = _MD_LIST_RE.match(line)
+        if m:
+            flush_para()
+            depth = len(m.group(1).replace("\t", "  ")) // 2
+            margin = 0.2 + depth * 1.3
+            parts.append(
+                f'<div class="md-li" style="margin-left:{margin:.1f}em">'
+                f'<span class="md-bullet">•</span> {_md_inline(m.group(2))}</div>'
+            )
+            continue
+        m = _MD_BQ_RE.match(line)
+        if m:
+            flush_para()
+            parts.append(f'<div class="md-bq">{_md_inline(m.group(1))}</div>')
+            continue
+        para.append(line.strip())
+    flush_para()
+    return "\n".join(parts)
 
 
 def _pretty_json(value: Any, raw_fallback: str) -> str:
@@ -839,6 +967,19 @@ def _render_node_details(node: Node, side: str, idx: int) -> str:
     elif kind == "assistant_text":
         out.append(f'<pre class="text">{esc(d.get("text", ""))}</pre>')
 
+    elif kind == "self_narration":
+        # Drop the leading "### Agent 自述 [stage]" line — already shown in the node
+        # title — then render the body markdown (bold fields / lists / inline code).
+        body = _SELF_NARRATION_RE.sub("", d.get("text", ""), count=1).lstrip("\n")
+        out.append('<div class="label">🤖 Agent 自述</div>')
+        out.append(f'<div class="md-body">{_md_to_html(body)}</div>')
+        out.append(
+            '<div class="self-narration-footer">'
+            '⚠️ AI 自述 — 模型自我叙述，未经客观验证，请谨慎参考。'
+            '标 ⚠️ 低可靠度 的字段尤其慎用。'
+            '</div>'
+        )
+
     elif kind in ("wiki_search", "wiki_get_page"):
         out.append('<div class="label">Input</div>')
         out.append(_render_json_or_text_block(d.get("input_json"), d.get("input_raw", "")))
@@ -929,6 +1070,7 @@ KIND_DOTS = [
     ("write", "#14b8a6", "Write"),
     ("edit", "#0ea5e9", "Edit"),
     ("assistant_text", "#f59e0b", "Agent text"),
+    ("self_narration", "#0284c7", "Agent 自述 (self-report)"),
     ("generic_tool", "#cbd5e1", "Bash/Read/Grep/..."),
     ("initial_task", "#8b5cf6", "Task"),
     ("user_text", "#a78bfa", "User-role text"),

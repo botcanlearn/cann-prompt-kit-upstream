@@ -68,6 +68,28 @@ cpk-gen-claude --ops sigmoid --with-wiki \
 `--device-iterations` 默认 5 (一次 try ≈ 1-3 分钟含 perf).
 metrics.jsonl 落每次 try 的 verdict / case_pass / case_total / job_id, 便于事后分析.
 
+### Agent 自述 (可观测性, --with-self-narration)
+
+让 agent 把"为什么这样查 / 看到了什么 / 失败怎么归因"这些原本是黑盒的思考**外化**出来, 便于人类复盘知识库到底有没有生效、以及 agent 的推理是否可靠。开关默认**关**:
+
+```bash
+cpk-gen-claude --ops sigmoid --with-wiki --with-device --device-iterations 6 \
+    --with-self-narration --model-name cc-wiki-device-sn
+```
+
+开启后 prompt 里会注入 `## 强制 Agent 自述` 段 (`prompts/fixed/<bench>/directives/self_narration.md`), 要求 agent 在 4 个时间点输出固定格式的 `### Agent 自述 [<stage>]` 块 (含 verbatim 实证引用):
+
+| stage | 时间点 | 记录什么 |
+|---|---|---|
+| `pre_query` | wiki_search 前 | 查询 intent + 期望结果 |
+| `post_search` | wiki_search 后 | 看到的关键信息 + 想读哪些全文 / 为什么 |
+| `post_pages` | wiki_get_page 后 | 是否拿到想要的 + 每页 verbatim 关键片段及其价值 |
+| `post_try` | try_kernel 后 | 结果是否符合预期 + 失败归因 (4 类) + diff 逐 hunk 解释 |
+
+复盘时用 `python tools/view_trace.py <轨迹.md>` 生成 HTML, 自述块会以**淡蓝色卡片 + "AI 自述请谨慎参考"** 小字渲染 (`tools/_trace_lib.py` 的 `self_narration` kind), 与客观事实 (tool IO / 代码 diff / 评测分) 视觉区分。
+
+> ⚠️ 自述本身是一种 intervention: 强制反思会改变 agent 行为 (通常变好)。要区分"知识库内容价值"和"反思流程自身价值", 需跑 `(--with-wiki on/off) × (--with-self-narration on/off)` 的 4 条件对照, 而不能只比开关前后。
+
 ### API 单轮 — vllm / qwen / 任意 OpenAI 兼容 endpoint
 
 ```bash
@@ -195,6 +217,7 @@ cann-prompt-kit 只负责**生成 .txt**. 落地评测两条路:
 --extra-prompt FILE [...]        临时追加 md 路径 (可多个)
 --with-device                    启用上板反馈 loop (经 cann-eval-web)
 --device-iterations N            try_kernel 上限, 默认 5
+--with-self-narration            启用强制 Agent 自述 (4 时间点结构化反思, 默认关; 见下「可观测性」)
 --device-eval-url URL            cann-eval-web base URL, 默认 env CANN_EVAL_URL 或 localhost:8765
 --alias NAME                     cann-eval-web alias (--with-device 必填)
 --device-id N                    cann-eval-web 占的 NPU 卡号 (0-15), 默认 0

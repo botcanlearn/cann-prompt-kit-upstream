@@ -18,6 +18,7 @@
     python tools/dump_prompt.py --ops sigmoid
     python tools/dump_prompt.py --ops sigmoid --device-iterations 10   # 调上板次数
     python tools/dump_prompt.py --ops sigmoid --no-device              # 只看 wiki, 不要 device 段
+    python tools/dump_prompt.py --ops sigmoid --with-self-narration    # 验证强制 Agent 自述段
     # openai backend: 等价 run_eval.sh 的 BACKEND=openai (单轮, 啥都不带)
     python tools/dump_prompt.py --backend openai --ops sigmoid
     # MultiKernelBench: 验证 6 块注册算子 prompt
@@ -110,6 +111,8 @@ def _simulated_cmd(args: argparse.Namespace) -> str:
         parts.append("--no-progress")
     if not args.no_device:
         parts += ["--with-device", "--device-iterations", str(args.device_iterations)]
+    if args.with_self_narration:
+        parts.append("--with-self-narration")
     if args.no_optional:
         parts.append("--no-optional")
     if args.extra_prompt:
@@ -147,6 +150,7 @@ def _build_one(args: argparse.Namespace, op: str) -> tuple[str, bool, str]:
         wiki_mode=args.wiki_mode,
         with_device=with_device,
         max_device_iters=args.device_iterations,
+        with_self_narration=args.with_self_narration,
         with_progress=progress_on,
         progress_path=progress_path,
         **common,
@@ -187,6 +191,9 @@ def main() -> None:
                         help="[cc] 知识库模式, 默认 skill")
     parser.add_argument("--device-iterations", type=int, default=10,
                         help="[cc] try_kernel 上限次数 (写进 device 段), 默认 10 (与 run_eval.sh cc 一致)")
+    parser.add_argument("--with-self-narration", action="store_true",
+                        help="[cc] 注入 '## 强制 Agent 自述' 段 (4 时间点结构化反思)。"
+                             "默认关 (与真实 cpk-gen-claude 一致, 该开关默认 OFF)")
     # ---- 通用 ----
     parser.add_argument("--no-optional", action="store_true",
                         help="跳过 prompts/optional/*.md (# 附加任务的用户自定义块) 注入")
@@ -212,7 +219,8 @@ def main() -> None:
     if args.backend == "openai":
         cc_only = [f for f, on in (("--no-wiki", args.no_wiki),
                                    ("--no-device", args.no_device),
-                                   ("--no-progress", args.no_progress)) if on]
+                                   ("--no-progress", args.no_progress),
+                                   ("--with-self-narration", args.with_self_narration)) if on]
         if cc_only:
             print(f"[INFO] backend=openai 单轮模式本就不带 wiki/device/progress, 以下参数无意义已忽略: {cc_only}")
 

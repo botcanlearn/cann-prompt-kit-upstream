@@ -19,5 +19,5 @@
    - 最常见的精度根因是 offset / tiling 推导错 —— 这种**重读自己的地址/分块推导**通常比调 debug 更快定位。
 
 5. `debug_kernel` 返回 `verdict (hang/crash/memory_error/clean/inconclusive) / summary / findings`, findings 每条带 `type / hint / evidence` (evidence 里就是 `#0 文件:行` 定位帧)。**verdict 是 crash / memory_error 且 findings 给了明确位置时**, 直接据它改 kernel; 回 `inconclusive` 就别在 debug 上继续耗, 换思路 (插桩看数值 / 重推算法)。
-6. **debug 不是产出口**: 它只给诊断信息。改完仍要再 `try_kernel` 验证, 最终 `submit_kernel_4string` 收口。
+6. **debug 不是产出口**: 它只给诊断信息。改完仍要再 `try_kernel` 验证, 最终 `{{SUBMIT_TOOL}}` 收口。
 7. debug 要重新上板、略慢: 拿到 findings 就去改、别对同一版重复刷同一个 mode; 症状对得上时它比盲猜快, 症状不对 (算法类精度错) 时继续推导/插桩比空调 debug 划算。
