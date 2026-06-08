@@ -31,8 +31,10 @@ from _trace_lib import (  # noqa: E402
     align_traces,
     build_nodes,
     compute_diffs,
+    compute_kb_funnel,
     parse_trajectory,
     render_node,
+    render_kb_funnel,
     render_legend_and_filter,
     esc,
     CSS_BASE,
@@ -76,8 +78,19 @@ def render_compare_html(
     ]))
 
     parts.append('<div class="grid">')
-    parts.append(f'<div class="col-header col-left">LEFT — {esc(label_left)}</div>')
-    parts.append(f'<div class="col-header col-right">RIGHT — {esc(label_right)}</div>')
+    parts.append(f'<div class="col-header col-left"><div class="ch-label">LEFT — {esc(label_left)}</div></div>')
+    parts.append(f'<div class="col-header col-right"><div class="ch-label">RIGHT — {esc(label_right)}</div></div>')
+
+    # KB-funnel row — non-sticky, sits below the (sticky) col-headers and scrolls
+    # away with the timeline. Both cells are emitted (one may be empty) so the two
+    # columns stay aligned even when only one trajectory loaded the KB.
+    funnel_left = render_kb_funnel(compute_kb_funnel(nodes_left))
+    funnel_right = render_kb_funnel(compute_kb_funnel(nodes_right))
+    if funnel_left or funnel_right:
+        parts.append('<div class="phase">')
+        parts.append(f'<div class="cell left kbf-cell">{funnel_left}</div>')
+        parts.append(f'<div class="cell right kbf-cell">{funnel_right}</div>')
+        parts.append("</div>")
 
     for ph_i, ph in enumerate(phases):
         left_html: list[str] = []

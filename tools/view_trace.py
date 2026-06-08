@@ -25,8 +25,10 @@ from _trace_lib import (  # noqa: E402
     Node,
     build_nodes,
     compute_diffs,
+    compute_kb_funnel,
     parse_trajectory,
     render_node,
+    render_kb_funnel,
     render_legend_and_filter,
     esc,
     CSS_BASE,
@@ -56,7 +58,11 @@ def render_single_html(nodes: list[Node], label: str, file_name: str) -> str:
     parts.append(render_legend_and_filter([(label, nodes)]))
 
     parts.append('<div class="grid">')
-    parts.append(f'<div class="col-header">{esc(label)}</div>')
+    parts.append(f'<div class="col-header"><div class="ch-label">{esc(label)}</div></div>')
+    # KB-funnel — non-sticky, below the (sticky) col-header, scrolls with content.
+    funnel = render_kb_funnel(compute_kb_funnel(nodes))
+    if funnel:
+        parts.append(f'<div class="cell kbf-cell">{funnel}</div>')
 
     # Render nodes in a single column. Group by sync points so we still see the
     # "▶ Sync point #N" headers as the agent's iteration milestones.

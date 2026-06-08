@@ -166,8 +166,8 @@ def build_workflow_chapter(
         return ""
 
     if with_device and with_wiki:
-        flow = ("查询知识库 → 设计开发 → try_kernel 提交评测 → "
-                "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
+        flow = ("以 **（查询知识库 → 设计/修改代码 → try_kernel 提交评测）** 为一轮迭代，"
+                "如此循环往复，解决报错或持续优化性能，直至 try_kernel 机会用尽，最终提交代码")
     elif with_device:
         flow = ("设计开发 → try_kernel 提交评测 → "
                 "迭代前述过程，解决报错或持续优化性能直至 try_kernel 机会用尽 → 最终提交代码")
@@ -176,6 +176,19 @@ def build_workflow_chapter(
 
     parts = ["# WORKFLOW 工作流", "",
              f"**你要严格遵循的算子开发工作流为**：{flow}"]
+
+    if with_wiki and with_device:
+        parts += [
+            "",
+            "**关键约束（务必遵守）**：括号里的三步是一个**完整循环**，每一轮都要从第一步重新走起。"
+            "尤其是——**每次动手写代码或修改代码之前，都必须先查一次知识库**。",
+        ]
+    elif with_wiki:  # with_wiki only
+        parts += [
+            "",
+            "**关键约束**：动手写代码之前先用 `Skill(cann-ask)` 查知识库；"
+            "若中途要调整实现思路，**修改前再查一次**，不要凭记忆硬写。",
+        ]
 
     if with_wiki:
         preamble, suffix, _ = wiki_prompt_parts(wiki_mode)
@@ -189,9 +202,10 @@ def build_workflow_chapter(
         # 第 6 点 (Wiki 反馈循环) 仅在 with_wiki 时出现; 否则该位置为空 (避免无 wiki 时
         # 仍提示模型去调 cann-ask)。
         wiki_feedback = (
-            "\n6. **Wiki 反馈循环**: 每次 `try_kernel` 拿到失败后, 若失败原因属于 "
-            "AscendC 知识盲区 (API 签名 / 编程范式 / 已知坑 / 工具链) 而非纯 typo, "
-            "应再调一次 `Skill(cann-ask)` 并把失败片段附在查询里。"
+            "\n6. **Wiki 反馈循环 (每轮必查)**: 把「查知识库」并入循环——**每次准备动手写或改"
+            "代码之前都先调一次 `Skill(cann-ask)`** (尤其 `try_kernel` 失败后, 把失败片段附在"
+            "查询里), 凡涉及 AscendC 知识盲区 (API 签名 / 编程范式 / 已知坑 / 工具链) 都先查再改, "
+            "不要只在第一轮查一次之后凭记忆硬写。"
         ) if with_wiki else ""
         # 2-string 模式 try_kernel 只收 kernel+plugin、提交走 submit_kernel_2string;
         # 4-string 收全 4 段、提交走 submit_kernel_4string。

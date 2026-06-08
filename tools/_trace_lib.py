@@ -558,6 +558,30 @@ html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFo
 .legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
 .legend .kind-filter label.all-toggle { font-weight: 600; color: #1f2937; margin-right: 12px; padding-right: 10px; border-right: 1px solid #e5e7eb; }
 .col-header { background: #fff; padding: 10px 14px; font-weight: 600; border-bottom: 2px solid #d1d5db; position: sticky; top: 78px; z-index: 50; min-width: 0; }
+.col-header .ch-label { font-weight: 600; font-size: 14px; }
+/* KB funnel — non-sticky panel in its own cell below the col-header; scrolls
+   away with the timeline. Only rendered for KB-loaded trajectories. */
+.kbf-cell { padding: 10px 8px; background: #fff; }
+.kb-funnel { margin: 0; border: 1px solid #c7d2fe; background: #eef2ff; border-radius: 6px; padding: 7px 9px; font-weight: 400; }
+.kbf-head { font-size: 12px; font-weight: 700; color: #3730a3; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
+.kbf-sub { font-size: 10px; font-weight: 600; color: #4338ca; background: #e0e7ff; border-radius: 8px; padding: 1px 7px; }
+.kbf-metrics { display: flex; flex-wrap: wrap; gap: 8px; }
+.kbf-chip { display: flex; flex-direction: column; min-width: 104px; border-radius: 5px; padding: 4px 9px; border-left: 4px solid #9ca3af; background: #fff; }
+.kbf-chip .kbf-label { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: #6b7280; }
+.kbf-chip .kbf-num { font-size: 17px; font-weight: 700; line-height: 1.15; color: #1f2937; }
+.kbf-chip .kbf-pct { font-size: 11px; font-weight: 600; color: #9ca3af; }
+.kbf-chip .kbf-desc { font-size: 10px; color: #9ca3af; }
+.kbf-good { border-left-color: #16a34a; background: #f0fdf4; }
+.kbf-good .kbf-num { color: #15803d; }
+.kbf-warn { border-left-color: #f59e0b; background: #fffbeb; }
+.kbf-warn .kbf-num { color: #b45309; }
+.kbf-bad  { border-left-color: #ef4444; background: #fef2f2; }
+.kbf-bad .kbf-num { color: #b91c1c; }
+.kbf-na   { border-left-color: #cbd5e1; }
+.kbf-na .kbf-num { color: #94a3b8; }
+.kbf-raw { font-size: 11px; color: #4b5563; margin-top: 6px; }
+.kbf-note { font-size: 11px; color: #92400e; background: #fef3c7; border-radius: 4px; padding: 3px 7px; margin-top: 5px; }
+.kbf-defs { font-size: 10px; color: #9ca3af; margin-top: 5px; line-height: 1.4; }
 .cell { background: #fff; padding: 0; border-bottom: 1px solid #e5e7eb; min-width: 0; overflow: hidden; }
 .cell.empty { background: #fafafa; padding: 8px; font-style: italic; color: #9ca3af; font-size: 12px; text-align: center; }
 .sync-row .cell { background: #fff7ed; border-top: 2px solid #fb923c; border-bottom: 2px solid #fb923c; padding: 0; }
@@ -1104,6 +1128,240 @@ def render_legend_and_filter(nodes_groups: list[tuple[str, list[Node]]]) -> str:
         )
     out.append("</span>")
     out.append("</div>")
+    return "".join(out)
+
+
+# ============================================================
+# 6.5 KB FUNNEL — per-trajectory knowledge-base consumption metrics
+#
+# Answers the question "药喂进去没有": for a trajectory that loaded the
+# cann-ask skill, did the agent actually QUERY the KB before each try_kernel,
+# READ the content it pulled, and CITE it afterwards. Three ratios, each with a
+# mechanically-checkable definition (no subjective judgement of trajectory
+# quality required):
+#   查询率  try_with_query / n_try   — try_kernel iterations preceded by a fresh
+#                                       wiki query (search/get_page). The KEY
+#                                       signal: a "query once then debug blind"
+#                                       run shows e.g. 1/6.
+#   读完率  delivered / n_get_page   — get_page results delivered inline, OR
+#                                       truncated-then-Read from the dump txt.
+#                                       Drops below 100% only when content hit
+#                                       the MCP token limit and was abandoned.
+#   引用率  cited / fetched          — fetched page-ids later named in the
+#                                       agent's own narration/text (heuristic,
+#                                       conservative lower bound).
+# ============================================================
+
+# Claude Code dumps over-large MCP results to <session>/tool-results/mcp-*.txt
+# and tells the agent to Read it in chunks. These markers identify a wiki result
+# that was truncated this way (so it was NOT delivered into context inline).
+_DUMP_MARKER_RE = re.compile(
+    r"exceeds maximum allowed tokens|MAX_MCP_OUTPUT_TOKENS|tool-results/mcp-cann-wiki",
+    re.I,
+)
+# A Read whose file_path points at such a wiki dump txt = agent went back for it.
+_DUMP_READ_RE = re.compile(r"mcp-cann-wiki-[^\s\"']*\.txt")
+
+
+@dataclass
+class KBFunnel:
+    active: bool = False          # cann-ask skill loaded / any wiki tool used
+    n_search: int = 0
+    n_get_page: int = 0
+    n_try: int = 0
+    n_submit: int = 0
+    try_with_query: int = 0       # try_kernel preceded by a fresh wiki query
+    pages_inline: int = 0         # get_page results delivered inline
+    pages_truncated: int = 0      # get_page results dumped to txt (over limit)
+    pages_truncated_read: int = 0 # ...of those, how many the agent Read back
+    fetched_ids: list = field(default_factory=list)
+    cited_ids: list = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def n_fetched(self) -> int:
+        return len(self.fetched_ids)
+
+    @property
+    def n_cited(self) -> int:
+        return len(self.cited_ids)
+
+    @property
+    def delivered(self) -> int:
+        return self.pages_inline + self.pages_truncated_read
+
+
+def _get_page_ids(node: Node) -> list[str]:
+    """Distinct page ids requested by one wiki_get_page call (supports both the
+    single-`id` and the list-`ids` input shapes)."""
+    ij = node.details.get("input_json")
+    ids: list[str] = []
+    if isinstance(ij, dict):
+        if isinstance(ij.get("id"), str) and ij["id"]:
+            ids.append(ij["id"])
+        if isinstance(ij.get("ids"), list):
+            ids.extend(str(x) for x in ij["ids"] if x)
+    return ids
+
+
+def compute_kb_funnel(nodes: list[Node]) -> KBFunnel:
+    """Compute KB consumption metrics for one trajectory. Returns a KBFunnel with
+    active=False (and zero metrics) when the trajectory did not load cann-ask /
+    never touched the wiki — callers should render nothing in that case."""
+    f = KBFunnel()
+    f.n_search = sum(1 for n in nodes if n.kind == "wiki_search")
+    f.n_get_page = sum(1 for n in nodes if n.kind == "wiki_get_page")
+    f.n_try = sum(1 for n in nodes if n.kind == "try_kernel")
+    f.n_submit = sum(1 for n in nodes if n.kind == "submit_kernel")
+
+    skill_loaded = any(
+        n.kind == "generic_tool"
+        and n.details.get("tool_name") == "Skill"
+        and "cann-ask" in str((n.details.get("input_json") or {}).get("skill", ""))
+        for n in nodes
+    )
+    f.active = skill_loaded or f.n_search > 0 or f.n_get_page > 0
+    if not f.active:
+        return f
+
+    # 查询率 — walk in order; a try_kernel "has a fresh query" if at least one
+    # wiki node appeared since the previous try_kernel (or the start).
+    pending = False
+    for n in nodes:
+        if n.kind in ("wiki_search", "wiki_get_page"):
+            pending = True
+        elif n.kind == "try_kernel":
+            if pending:
+                f.try_with_query += 1
+            pending = False
+
+    # 读完率 — split get_page results into inline vs truncated; for truncated
+    # ones, credit delivery only if the agent later Read a wiki dump txt.
+    dump_reads = sum(
+        1 for n in nodes
+        if n.kind == "generic_tool"
+        and n.details.get("tool_name") == "Read"
+        and _DUMP_READ_RE.search(
+            str((n.details.get("input_json") or {}).get("file_path", ""))
+        )
+    )
+    for n in nodes:
+        if n.kind != "wiki_get_page":
+            continue
+        if _DUMP_MARKER_RE.search(n.details.get("result_raw") or ""):
+            f.pages_truncated += 1
+        else:
+            f.pages_inline += 1
+    f.pages_truncated_read = min(f.pages_truncated, dump_reads)
+
+    # 引用率 (heuristic) — distinct fetched page-ids, then check whether each id
+    # is named verbatim in the agent's OWN later text (self-narration / prose /
+    # try_kernel reaction) AFTER the first get_page. Kernel code is excluded so an
+    # operator-name that merely appears in the op's source doesn't count. Matching
+    # the full prefixed id (e.g. "operator:apply_rotary_pos_emb") keeps this a
+    # conservative lower bound rather than an inflated keyword hit.
+    for n in nodes:
+        if n.kind == "wiki_get_page":
+            for pid in _get_page_ids(n):
+                if pid not in f.fetched_ids:
+                    f.fetched_ids.append(pid)
+    corpus_parts: list[str] = []
+    seen_first_page = False
+    for n in nodes:
+        if n.kind == "wiki_get_page":
+            seen_first_page = True
+            continue
+        if not seen_first_page:
+            continue
+        if n.kind in ("self_narration", "assistant_text"):
+            corpus_parts.append(n.details.get("text", "") or "")
+        elif n.kind in ("try_kernel", "submit_kernel"):
+            corpus_parts.append(n.details.get("reaction", "") or "")
+    corpus = "\n".join(corpus_parts)
+    f.cited_ids = [pid for pid in f.fetched_ids if pid and pid in corpus]
+
+    # Auto-surfaced one-line finding.
+    if (f.n_search + f.n_get_page) == 0:
+        f.note = "cann-ask 已加载，但整条轨迹 0 次知识库查询"
+    elif f.n_try > 1 and f.try_with_query <= 1:
+        f.note = (
+            f"KB 查询集中在前 {f.try_with_query} 次 try_kernel；"
+            f"其余 {f.n_try - f.try_with_query} 次调试迭代期间 0 次查询"
+        )
+    return f
+
+
+def _kbf_ratio_class(num: int, den: int) -> str:
+    if den == 0:
+        return "na"
+    r = num / den
+    if r >= 0.8:
+        return "good"
+    if r >= 0.34:
+        return "warn"
+    return "bad"
+
+
+def render_kb_funnel(f: KBFunnel) -> str:
+    """Render the sticky KB-funnel panel for one trajectory (placed inside its
+    col-header so it floats above that trajectory's timeline). Empty string when
+    the trajectory had no KB — callers concatenate this after the column label."""
+    if not f.active:
+        return ""
+
+    def chip(label: str, num: int, den: int, val: str, desc: str, tip: str) -> str:
+        cls = _kbf_ratio_class(num, den)
+        pct = f"{(100 * num / den):.0f}%" if den else "—"
+        return (
+            f'<span class="kbf-chip kbf-{cls}" title="{esc(tip)}">'
+            f'<span class="kbf-label">{esc(label)}</span>'
+            f'<span class="kbf-num">{esc(val)}<span class="kbf-pct"> {esc(pct)}</span></span>'
+            f'<span class="kbf-desc">{esc(desc)}</span>'
+            f'</span>'
+        )
+
+    q_val = f"{f.try_with_query}/{f.n_try}" if f.n_try else "—"
+    r_val = f"{f.delivered}/{f.n_get_page}" if f.n_get_page else "—"
+    c_val = f"{f.n_cited}/{f.n_fetched}" if f.n_fetched else "—"
+
+    out = ['<div class="kb-funnel">']
+    out.append(
+        '<div class="kbf-head">📚 知识库查询漏斗'
+        '<span class="kbf-sub">cann-ask 已加载</span></div>'
+    )
+    out.append('<div class="kbf-metrics">')
+    out.append(chip(
+        "查询率", f.try_with_query, f.n_try, q_val, "try_kernel 前有新查询",
+        "有 ≥1 次新 wiki 查询(search/get_page)的 try_kernel 次数 / 全部 try_kernel 次数。"
+        "衡量是否“每次 try_kernel 前先查 KB”。",
+    ))
+    out.append(chip(
+        "读完率", f.delivered, f.n_get_page, r_val, "get_page 内容已送达",
+        "get_page 结果内联送达(未超 MCP token 限制) + 被截断转存后又被 Read 回来的页数 / "
+        "全部 get_page 次数。低于 100% = 有 KB 内容因过大被截断且未读取。",
+    ))
+    out.append(chip(
+        "引用率", f.n_cited, f.n_fetched, c_val, "抓取页被后续点名",
+        "抓取的 page-id 在抓取之后的 agent 自述/文本中被点名的比例(启发式·保守下界，"
+        "按完整带前缀 id 匹配，不含 kernel 代码)。",
+    ))
+    out.append('</div>')
+    out.append(
+        '<div class="kbf-raw">原始计数 · '
+        f'wiki_search {f.n_search} · wiki_get_page {f.n_get_page}(页 {f.n_fetched})'
+        f' · try_kernel {f.n_try} · submit {f.n_submit}'
+        + (f' · 截断转存 {f.pages_truncated}(读回 {f.pages_truncated_read})'
+           if f.pages_truncated else '')
+        + '</div>'
+    )
+    if f.note:
+        out.append(f'<div class="kbf-note">⚠ {esc(f.note)}</div>')
+    out.append(
+        '<div class="kbf-defs">查询率=有新 KB 查询的 try_kernel 占比 · '
+        '读完率=get_page 内联送达或截断后被读取占比 · '
+        '引用率(启发式)=抓取页在后续自述/文本中被点名(保守下界)</div>'
+    )
+    out.append('</div>')
     return "".join(out)
 
 
